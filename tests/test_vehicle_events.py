@@ -440,6 +440,56 @@ def test_a_database_error_does_not_use_up_the_edge(db, manager, car, monkeypatch
     assert len(_events(db)) == 1
 
 
+def test_the_end_temperature_is_read_during_the_event(db, manager, car):
+    # A reading from before the start is the start value, never the end value.
+    car.send("v.e.cabintemp", "8", _at(-2))
+    car.send("v.e.charging12v", "yes", _at(0))
+    car.send("v.e.charging12v", "no", _at(120))
+
+    [event] = _events(db)
+    assert event.cabin_temp_start == 8.0 and event.cabin_temp_end is None
+
+
+def test_a_resumed_row_takes_the_reading_sent_just_before_the_edge(db, manager, car):
+    # The live burst before the resuming edge fills the missing start value.
+    row_id = _open_row(db, "climate", _at(-10), _at(-5))
+    fresh = _restarted(manager)
+    car.send("v.e.cabintemp", "9", _at(1))
+    car.send("v.e.hvac", "yes", _at(2))
+    assert fresh.active["CAR1"].event_id == row_id
+    [event] = _events(db)
+    assert event.cabin_temp_start == 9.0
+    assert "cabin_temp_start" not in fresh.active["CAR1"].pending
+
+
+def test_a_reopened_event_takes_the_reading_sent_during_the_pause(db, manager, car):
+    car.send("v.e.hvac", "yes", _at(0))
+    car.send("v.e.hvac", "no", _at(10))
+    car.send("v.e.cabintemp", "9", _at(10.1))
+    car.send("v.e.hvac", "yes", _at(10.25))
+    [event] = _events(db)
+    assert event.cabin_temp_start == 9.0
+    assert "cabin_temp_start" not in manager.active["CAR1"].pending
+
+
+def test_a_failed_reading_write_leaves_the_column_pending(db, manager, car, monkeypatch):
+    real = event_crud.update_event
+    calls = []
+
+    def failing_once(*a, **k):
+        if "cabin_temp_start" in k and not calls:
+            calls.append(1)
+            raise RuntimeError("database is locked")
+        return real(*a, **k)
+
+    car.send("v.e.hvac", "yes", _at(0))
+    monkeypatch.setattr(event_crud, "update_event", failing_once)
+    car.send("v.e.cabintemp", "9", _at(1))
+    assert calls and _events(db)[0].cabin_temp_start is None
+    car.send("v.e.cabintemp", "10", _at(2))
+    assert _events(db)[0].cabin_temp_start == 10.0
+
+
 def test_a_charge_older_than_the_metric_cache_is_still_a_charge(db, manager, car):
     car.send("v.c.charging", "yes", _at(0))
     # Hours later the store has dropped the unchanged value.
@@ -625,7 +675,7 @@ def test_the_subscriber_reads_both_event_topics(monkeypatch):
     seen = []
     monkeypatch.setattr(module.event_manager, "process_event",
                         lambda vid, name, ts: seen.append((vid, name)))
-    monkeypatch.setattr(module.mqtt_topic_auth, "topic_owner_matches", lambda *a: True)
+    monkeypatch.setattr(module.mqtt_topic_auth, "topic_vehicle_speaks_mqtt", lambda *a, **k: True)
     sub = module.MqttMetricsSubscriber()
     legacy = SimpleNamespace(topic="ovms/user/car1/event", payload=b"vehicle.charge.12v.start", retain=False)
     styled = SimpleNamespace(topic="ovms/user/car1/event/vehicle/charge/12v/stop", payload=b"", retain=False)

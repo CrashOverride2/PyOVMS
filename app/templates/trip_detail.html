@@ -159,6 +159,8 @@ document.addEventListener('alpine:init', () => {
         lastCurrent: null,
         trackLayer: null,
         markerLayer: null,
+        // After a single point, the first refresh with a line frames it again.
+        trackWasPoint: false,
         tripView: {
             startTimeText: 'N/A',
             endTimeLabel: tripDetailConfig.labels.endTime,
@@ -350,12 +352,13 @@ document.addEventListener('alpine:init', () => {
             this.map = null;
             this.trackLayer = null;
             this.markerLayer = null;
+            this.trackWasPoint = false;
         },
 
         initMap(attempt = 0) {
             if (typeof L === 'undefined' || !this.trip || !this.trip.geojson) {
-                // A trip that has only just started has a single point and no line yet;
-                // the next refresh draws it.
+                // An older Karto sends no line for a trip that has only just
+                // started (a single point); the next refresh draws it.
                 document.getElementById('trip-map').innerHTML = `<div class="flex items-center justify-center h-full text-text-secondary">{{ _("Map data not available for this trip.") }}</div>`;
                 return;
             }
@@ -470,7 +473,11 @@ document.addEventListener('alpine:init', () => {
             if (this.trackLayer) this.map.removeLayer(this.trackLayer);
             if (this.markerLayer) this.map.removeLayer(this.markerLayer);
             this.trackLayer = L.geoJSON(geojsonData, { style: { color: "#39FF14", weight: 4, opacity: 0.8 } }).addTo(this.map);
-            if (fit) this.map.fitBounds(this.trackLayer.getBounds().pad(0.1));
+            // A zero-length line: cap the zoom.
+            const bounds = this.trackLayer.getBounds();
+            const isPoint = bounds.getNorthEast().equals(bounds.getSouthWest());
+            if (fit || (this.trackWasPoint && !isPoint)) this.map.fitBounds(bounds.pad(0.1), { maxZoom: 16 });
+            this.trackWasPoint = isPoint;
 
             const startCoordGeoJSON = geojsonData.coordinates[0];
             const endCoordGeoJSON = geojsonData.coordinates[geojsonData.coordinates.length - 1];

@@ -1,0 +1,140 @@
+{#- The History tab (static/js/metric_history.js); labels are passed as JSON. -#}
+{%- set history_config = {
+    'vehicleId': vehicle.vehicle_id,
+    'lang': user_locale or 'en',
+    'imperial': user_prefers_imperial,
+    'timezone': user_timezone,
+    'labels': {
+        'metrics': {
+            'v.b.soc': _('State of charge'),
+            'v.b.range.est': _('Estimated range'),
+            'v.b.range.ideal': _('Ideal range'),
+            'v.b.soh': _('State of health'),
+            'v.b.cac': _('Capacity (CAC)'),
+            'v.b.voltage': _('Pack voltage'),
+            'v.b.current': _('Pack current'),
+            'v.b.power': _('Pack power'),
+            'v.b.temp': _('Battery temperature'),
+            'v.b.12v.voltage': _('12 V battery'),
+            'v.b.12v.current': _('12 V current'),
+            'v.e.temp': _('Ambient temperature'),
+            'v.e.cabintemp': _('Cabin temperature'),
+            'v.p.odometer': _('Odometer'),
+        },
+        'groups': {
+            'battery': _('Main Battery'),
+            'aux': _('12V System'),
+            'climate': _('Environment'),
+            'vehicle': _('Vehicle'),
+        },
+        'ranges': {
+            '24h': _('24 hours'),
+            '7d': _('7 days'),
+            '30d': _('30 days'),
+            '1y': _('1 year'),
+        },
+        'loadFailed': _('Could not load the history (status %(status)s).'),
+        'mean': _('Mean'),
+        'min': _('min'),
+        'max': _('max'),
+        'dailyValues': _('Daily values'),
+        'rawValues': _('Recorded values'),
+        'inPeriod': _('In this period'),
+    },
+} -%}
+<script type="application/json" id="metric-history-config">{{ history_config | tojson }}</script>
+
+
+{%- macro stat(label, value, sub, value_class='text-text-primary') -%}
+<div class="rounded-lg bg-dark-bg/60 border border-border-color/40 px-3 py-2.5 min-w-0">
+    <div class="text-xs text-text-secondary">{{ label }}</div>
+    <div x-text="{{ value }}" class="mt-0.5 text-lg font-semibold tabular-nums truncate {{ value_class }}">–</div>
+    <div x-text="{{ sub }}" class="text-[11px] text-text-secondary truncate min-h-[1rem]"></div>
+</div>
+{%- endmacro -%}
+
+<section x-data="metricHistory" class="bg-card-bg border border-border-color rounded-xl shadow-md overflow-hidden">
+    {# ── header: title left, period as a segmented control right ── #}
+    <div class="px-5 pt-5 pb-4 flex flex-wrap items-start justify-between gap-4 border-b border-border-color/60">
+        <div class="flex items-start gap-3 min-w-0">
+            <div class="flex-none w-9 h-9 rounded-lg bg-neon-blue/10 border border-neon-blue/30 flex items-center justify-center text-neon-blue">
+                <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 3v18h18M7 15l4-4 3 3 6-6"/></svg>
+            </div>
+            <div class="min-w-0">
+                <h2 class="text-lg font-semibold text-text-primary leading-tight">{{ _('History') }}</h2>
+                <p class="text-xs text-text-secondary mt-0.5 max-w-xl">{{ _('Recorded values of the most important metrics. A gap in a line means the vehicle was not heard during that time.') }}</p>
+            </div>
+        </div>
+        <div x-show="showPicker" class="inline-flex p-1 rounded-lg bg-dark-bg border border-border-color/70" role="group" aria-label="{{ _('Period') }}" x-cloak>
+            <template x-for="item in ranges" :key="item.key">
+                <button type="button" @click="selectRange" :data-range="item.key" :class="item.cls" :aria-pressed="item.pressed"
+                        class="px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap" x-text="item.label"></button>
+            </template>
+        </div>
+    </div>
+
+    <div class="p-5">
+        <div x-show="showRecordingOff" class="mb-5 flex items-start gap-3 p-3 rounded-lg border border-amber-500/40 bg-amber-500/10 text-sm text-amber-200" x-cloak>
+            <svg class="w-5 h-5 flex-none text-amber-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m0 3.75h.008M10.34 3.94L1.82 18a1.875 1.875 0 001.6 2.82h17.16a1.875 1.875 0 001.6-2.82L13.66 3.94a1.875 1.875 0 00-3.32 0z"/></svg>
+            <div>
+                {{ _('History recording is switched off for this vehicle, so no new values are recorded.') }}
+                <a href="{{ url_for('ui_edit_vehicle_form', vehicle_db_id=vehicle.id) }}" class="underline hover:text-amber-100">{{ _('Switch it on in the vehicle settings.') }}</a>
+            </div>
+        </div>
+
+        <div x-show="showNothingRecorded" class="py-12 flex flex-col items-center text-center text-text-secondary" x-cloak>
+            <svg class="w-10 h-10 mb-3 text-border-color" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 3v18h18M7 15l4-4 3 3 6-6"/></svg>
+            <p class="text-sm max-w-md">{{ _('No values have been recorded for this vehicle yet. They appear as soon as the module reports.') }}</p>
+        </div>
+
+        <div x-show="showPicker" class="grid grid-cols-1 lg:grid-cols-[14rem_minmax(0,1fr)] gap-5" x-cloak>
+            {# ── metric picker: a sidebar on large screens, wrapping chips below ── #}
+            <nav class="space-y-4" aria-label="{{ _('Metric') }}">
+                <template x-for="group in groups" :key="group.key">
+                    <div>
+                        <div class="flex items-center gap-2 mb-1.5 px-1">
+                            <span :class="group.dotCls" class="w-2 h-2 rounded-full"></span>
+                            <span class="text-[11px] font-semibold uppercase tracking-wider text-text-secondary" x-text="group.label"></span>
+                        </div>
+                        <div class="flex flex-wrap gap-1.5 lg:flex-col lg:gap-0.5">
+                            <template x-for="item in group.items" :key="item.key">
+                                <button type="button" @click="selectMetric" :data-metric="item.key" :class="item.cls" :aria-pressed="item.pressed"
+                                        class="px-3 py-1.5 text-xs lg:text-sm rounded-full lg:rounded-md border lg:border-0 lg:border-l-2 lg:text-left transition-colors" x-text="item.label"></button>
+                            </template>
+                        </div>
+                    </div>
+                </template>
+            </nav>
+
+            <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-2 mb-3">
+                    <span :class="accentDotClass" class="w-2.5 h-2.5 rounded-full"></span>
+                    <h3 class="text-base font-semibold text-text-primary" x-text="metricLabel"></h3>
+                    <span x-show="showUnit" x-text="metricUnit" class="px-1.5 py-0.5 text-[11px] rounded border border-border-color text-text-secondary"></span>
+                    <span x-show="showResolution" x-text="resolutionText" class="px-1.5 py-0.5 text-[11px] rounded bg-dark-bg border border-border-color/60 text-text-secondary"></span>
+                </div>
+
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4" :class="statsClass">
+                    {{ stat(_('Latest'), 'latestText', 'latestSubText', 'text-text-primary') }}
+                    {{ stat(_('Minimum'), 'minText', 'minSubText') }}
+                    {{ stat(_('Maximum'), 'maxText', 'maxSubText') }}
+                    {{ stat(_('Change'), 'changeText', 'changeSubText') }}
+                </div>
+
+                <div class="relative h-80 lg:h-[26rem] rounded-lg border border-border-color/60 bg-dark-bg/40 p-2 transition-opacity" :class="chartBoxClass">
+                    <canvas x-ref="canvas" aria-label="{{ _('History chart') }}" role="img"></canvas>
+                    <div x-show="showLoading" class="absolute inset-0 flex items-center justify-center gap-2 text-text-secondary text-sm" x-cloak>
+                        <svg class="w-5 h-5 animate-spin text-neon-blue" fill="none" viewBox="0 0 24 24" aria-hidden="true"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle><path class="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v3a5 5 0 00-5 5H4z"></path></svg>
+                        <span>{{ _('Loading…') }}</span>
+                    </div>
+                    <div x-show="showEmpty" class="absolute inset-0 flex flex-col items-center justify-center text-text-secondary text-sm" x-cloak>
+                        <svg class="w-8 h-8 mb-2 text-border-color" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6l3 1.5M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+                        {{ _('No values in this period.') }}
+                    </div>
+                    <div x-show="showError" class="absolute inset-0 flex items-center justify-center text-red-400 text-sm px-4 text-center" x-text="errorText" x-cloak></div>
+                </div>
+                <p x-show="showDailyNote" class="mt-2 text-xs text-text-secondary" x-cloak>{{ _('Daily values: the line is the mean of each day, the band its minimum and maximum.') }}</p>
+            </div>
+        </div>
+    </div>
+</section>

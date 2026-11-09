@@ -55,7 +55,11 @@ msgstr "(laisser décoché pour V3 uniquement)"
 msgid "(max)"
 msgstr "(max)"
 
-#: app/templates/_vehicle_events.html
+#: app/templates/_vehicle_history.html
+msgid "1 year"
+msgstr "1 an"
+
+#: app/templates/_vehicle_events.html app/templates/_vehicle_history.html
 msgid "12 V battery"
 msgstr "Batterie 12 V"
 
@@ -66,6 +70,10 @@ msgstr "Charge de la batterie 12 V"
 #: app/templates/_vehicle_events.html
 msgid "12 V battery charged"
 msgstr "Batterie 12 V chargée"
+
+#: app/templates/_vehicle_history.html
+msgid "12 V current"
+msgstr "Courant 12 V"
 
 #: app/templates/edit_user.html
 #, python-format
@@ -80,11 +88,11 @@ msgstr ""
 msgid "12V Battery"
 msgstr "Batterie 12V"
 
-#: app/templates/vehicle_detail.html
+#: app/templates/_vehicle_history.html app/templates/vehicle_detail.html
 msgid "12V System"
 msgstr "Système 12V"
 
-#: app/routers/ui/vehicles.py
+#: app/routers/ui/vehicles.py app/templates/_vehicle_history.html
 msgid "24 hours"
 msgstr "24 heures"
 
@@ -92,11 +100,11 @@ msgstr "24 heures"
 msgid "2FA"
 msgstr "2FA"
 
-#: app/routers/ui/vehicles.py
+#: app/routers/ui/vehicles.py app/templates/_vehicle_history.html
 msgid "30 days"
 msgstr "30 jours"
 
-#: app/routers/ui/vehicles.py
+#: app/routers/ui/vehicles.py app/templates/_vehicle_history.html
 msgid "7 days"
 msgstr "7 jours"
 
@@ -438,8 +446,8 @@ msgstr ""
 msgid "Always test rotation in a development environment first."
 msgstr "Testez toujours d'abord la rotation dans un environnement de développement."
 
-#: app/templates/_vehicle_events.html app/templates/_vehicle_overview.html
-#: app/templates/index.html
+#: app/templates/_vehicle_events.html app/templates/_vehicle_history.html
+#: app/templates/_vehicle_overview.html app/templates/index.html
 msgid "Ambient temperature"
 msgstr "Température extérieure"
 
@@ -764,8 +772,8 @@ msgstr "Courant de la batterie"
 msgid "Battery health"
 msgstr "État de la batterie"
 
-#: app/templates/_vehicle_overview.html app/templates/charge_detail.html
-#: app/templates/index.html
+#: app/templates/_vehicle_history.html app/templates/_vehicle_overview.html
+#: app/templates/charge_detail.html app/templates/index.html
 msgid "Battery temperature"
 msgstr "Température de la batterie"
 
@@ -868,7 +876,8 @@ msgstr "Jeton CSRF absent de l'envoi du formulaire."
 msgid "CSRF token missing from session. Please refresh the page."
 msgstr "Jeton CSRF absent de la session. Veuillez actualiser la page."
 
-#: app/templates/_vehicle_events.html app/templates/_vehicle_overview.html
+#: app/templates/_vehicle_events.html app/templates/_vehicle_history.html
+#: app/templates/_vehicle_overview.html
 msgid "Cabin temperature"
 msgstr "Température de l'habitacle"
 
@@ -945,6 +954,10 @@ msgstr "Impossible de traiter l'inscription : le serveur de messagerie n'est pas
 msgid "Cannot remove the last remaining admin account."
 msgstr "Impossible de retirer le dernier compte administrateur."
 
+#: app/templates/_vehicle_history.html
+msgid "Capacity (CAC)"
+msgstr "Capacité (CAC)"
+
 #: app/templates/vehicle_detail.html
 msgid "Cell"
 msgstr "Cellule"
@@ -952,6 +965,10 @@ msgstr "Cellule"
 #: app/templates/vehicle_detail.html
 msgid "Cell Stats"
 msgstr "Statistiques des cellules"
+
+#: app/templates/_vehicle_history.html
+msgid "Change"
+msgstr "Variation"
 
 #: app/templates/profile.html
 msgid "Change Password"
@@ -1049,6 +1066,10 @@ msgstr "Effacer la carte et la recherche"
 #: app/templates/admin_logs.html
 msgid "Clear all log lines from view?"
 msgstr "Effacer toutes les lignes de journal de l'affichage ?"
+
+#: app/templates/_vehicle_terminal.html
+msgid "Clear command history"
+msgstr "Effacer l'historique des commandes"
 
 #: app/templates/_trip_statistics.html
 msgid "Click a bar on the chart to see details."
@@ -1174,6 +1195,11 @@ msgstr ""
 "Impossible de supprimer l'utilisateur %(name)s. Des véhicules ou des profils AP lui "
 "sont peut-être associés."
 
+#: app/templates/_vehicle_history.html
+#, python-format
+msgid "Could not load the history (status %(status)s)."
+msgstr "Impossible de charger l'historique (statut %(status)s)."
+
 #: app/templates/vehicle_detail.html
 msgid "Could not remove favorite."
 msgstr "Impossible de supprimer le favori."
@@ -1245,6 +1271,16 @@ msgstr "IP actuellement bloquées"
 #: app/templates/_trip_statistics.html
 msgid "Daily"
 msgstr "Quotidien"
+
+#: app/templates/_vehicle_history.html
+msgid "Daily values"
+msgstr "Valeurs journalières"
+
+#: app/templates/_vehicle_history.html
+msgid "Daily values: the line is the mean of each day, the band its minimum and maximum."
+msgstr ""
+"Valeurs journalières : la ligne est la moyenne de chaque jour, la bande son minimum "
+"et son maximum."
 
 #: app/templates/admin_dashboard.html
 msgid "Danger (Red)"
@@ -1420,6 +1456,10 @@ msgstr "Vous n'avez pas de compte ?"
 msgid "Donation"
 msgstr "Don"
 
+#: app/templates/_vehicle_terminal.html
+msgid "Done"
+msgstr "Terminé"
+
 #: app/templates/vehicle_detail.html
 msgid "Doors & Windows"
 msgstr "Portes et fenêtres"
@@ -1481,6 +1521,10 @@ msgstr "Modifier le véhicule"
 #, python-format
 msgid "Edit Vehicle: %(id)s"
 msgstr "Modifier le véhicule : %(id)s"
+
+#: app/templates/_vehicle_terminal.html
+msgid "Edit favorites"
+msgstr "Modifier les favoris"
 
 #: app/templates/_vehicle_notifications.html app/templates/edit_user.html
 #: app/templates/email/admin_lifecycle_account.html
@@ -1633,7 +1677,7 @@ msgstr ""
 msgid "Enter your new password for account: %(username)s"
 msgstr "Saisissez votre nouveau mot de passe pour le compte : %(username)s"
 
-#: app/templates/vehicle_detail.html
+#: app/templates/_vehicle_history.html app/templates/vehicle_detail.html
 msgid "Environment"
 msgstr "Environnement"
 
@@ -1677,6 +1721,10 @@ msgstr "Erreurs :"
 #: app/templates/_vehicle_overview.html
 msgid "Est. Range"
 msgstr "Autonomie est."
+
+#: app/templates/_vehicle_history.html
+msgid "Estimated range"
+msgstr "Autonomie estimée"
 
 #: app/templates/vehicle_detail.html
 msgid "Event"
@@ -1832,6 +1880,10 @@ msgstr "Premier"
 msgid "For user:"
 msgstr "Pour l'utilisateur :"
 
+#: app/templates/_vehicle_terminal.html
+msgid "Forget the commands kept in this browser for ↑/↓"
+msgstr "Oublier les commandes conservées dans ce navigateur pour ↑/↓"
+
 #: app/routers/ui/auth.py app/templates/forgot_password.html
 msgid "Forgot Password"
 msgstr "Mot de passe oublié"
@@ -1945,6 +1997,20 @@ msgstr "Bonjour,"
 msgid "High Risk"
 msgstr "Risque élevé"
 
+#: app/templates/_vehicle_history.html app/templates/vehicle_detail.html
+msgid "History"
+msgstr "Historique"
+
+#: app/templates/_vehicle_history.html
+msgid "History chart"
+msgstr "Graphique de l'historique"
+
+#: app/templates/_vehicle_history.html
+msgid "History recording is switched off for this vehicle, so no new values are recorded."
+msgstr ""
+"L'enregistrement de l'historique est désactivé pour ce véhicule : aucune nouvelle "
+"valeur n'est enregistrée."
+
 #: app/templates/vehicle_datalogs.html
 msgid ""
 "History records the vehicle module sends as data notifications (e.g. trip and charge "
@@ -1974,6 +2040,10 @@ msgstr "Adresse IP bloquée !"
 #: app/templates/security_events_dashboard.html
 msgid "IP:"
 msgstr "IP :"
+
+#: app/templates/_vehicle_history.html
+msgid "Ideal range"
+msgstr "Autonomie idéale"
 
 #: app/templates/forgot_password_sent.html
 msgid ""
@@ -2081,6 +2151,10 @@ msgstr "Remarques importantes"
 #: app/templates/trip_detail.html app/templates/vehicle_detail.html
 msgid "In progress"
 msgstr "En cours"
+
+#: app/templates/_vehicle_history.html
+msgid "In this period"
+msgstr "Sur cette période"
 
 #: app/templates/autoprovision_management.html app/templates/profile.html
 msgid "Inactive"
@@ -2335,6 +2409,10 @@ msgstr "Dernière activité"
 msgid "Last used:"
 msgstr "Dernière utilisation :"
 
+#: app/templates/_vehicle_history.html
+msgid "Latest"
+msgstr "Actuel"
+
 #: app/templates/_trip_search_heatmap.html
 msgid "Latitude"
 msgstr "Latitude"
@@ -2415,7 +2493,7 @@ msgstr "Chargement des trajets..."
 msgid "Loading..."
 msgstr "Chargement..."
 
-#: app/templates/blocked_ips.html
+#: app/templates/_vehicle_history.html app/templates/blocked_ips.html
 msgid "Loading…"
 msgstr "Chargement…"
 
@@ -2503,7 +2581,7 @@ msgstr "MQTT n'est pas configuré sur ce serveur."
 msgid "MQTT-based. More efficient, real-time metrics."
 msgstr "Basé sur MQTT. Plus efficace, métriques en temps réel."
 
-#: app/templates/vehicle_detail.html
+#: app/templates/_vehicle_history.html app/templates/vehicle_detail.html
 msgid "Main Battery"
 msgstr "Batterie principale"
 
@@ -2572,9 +2650,21 @@ msgstr "Puissance max."
 msgid "Max:"
 msgstr "Max :"
 
+#: app/templates/_vehicle_history.html
+msgid "Maximum"
+msgstr "Maximum"
+
+#: app/templates/_vehicle_history.html
+msgid "Mean"
+msgstr "Moyenne"
+
 #: app/templates/admin_dashboard.html
 msgid "Memory Usage"
 msgstr "Utilisation de la mémoire"
+
+#: app/templates/_vehicle_history.html
+msgid "Metric"
+msgstr "Métrique"
 
 #: app/templates/profile.html
 msgid "Metric (km, kph)"
@@ -2583,6 +2673,10 @@ msgstr "Métrique (km, km/h)"
 #: app/templates/_vehicle_cell_stats.html
 msgid "Min:"
 msgstr "Min :"
+
+#: app/templates/_vehicle_history.html
+msgid "Minimum"
+msgstr "Minimum"
 
 #: app/templates/reset_password.html
 msgid "Minimum 12 characters"
@@ -2833,6 +2927,18 @@ msgstr ""
 "Aucun utilisateur trouvé (sauf éventuellement vous-même si vous êtes le seul "
 "administrateur)."
 
+#: app/templates/_vehicle_history.html
+msgid ""
+"No values have been recorded for this vehicle yet. They appear as soon as the module "
+"reports."
+msgstr ""
+"Aucune valeur n'a encore été enregistrée pour ce véhicule. Elles apparaissent dès que"
+" le module transmet."
+
+#: app/templates/_vehicle_history.html
+msgid "No values in this period."
+msgstr "Aucune valeur sur cette période."
+
 #: app/templates/admin_dashboard.html
 msgid "No vehicles found on the server."
 msgstr "Aucun véhicule trouvé sur le serveur."
@@ -2938,7 +3044,8 @@ msgstr "Alerte de sécurité OVMS – Adresse IP bloquée"
 msgid "OVMS Security Alert: IP Blocked"
 msgstr "Alerte de sécurité OVMS : adresse IP bloquée"
 
-#: app/templates/_vehicle_overview.html app/templates/index.html
+#: app/templates/_vehicle_history.html app/templates/_vehicle_overview.html
+#: app/templates/index.html
 msgid "Odometer"
 msgstr "Kilométrage"
 
@@ -3049,6 +3156,18 @@ msgstr "Propriétaire"
 msgid "Owner Email"
 msgstr "E-mail du propriétaire"
 
+#: app/templates/_vehicle_history.html
+msgid "Pack current"
+msgstr "Courant de la batterie"
+
+#: app/templates/_vehicle_history.html
+msgid "Pack power"
+msgstr "Puissance de la batterie"
+
+#: app/templates/_vehicle_history.html
+msgid "Pack voltage"
+msgstr "Tension de la batterie"
+
 #: app/templates/_charge_list.html app/templates/_trip_list.html
 #: app/templates/_trip_search_heatmap.html app/templates/_vehicle_events.html
 #: app/templates/vehicle_datalogs.html
@@ -3127,6 +3246,10 @@ msgstr "Mettre la diffusion en pause"
 #: app/templates/admin_dashboard.html app/templates/users_management.html
 msgid "Pending deletion"
 msgstr "Suppression en attente"
+
+#: app/templates/_vehicle_history.html
+msgid "Period"
+msgstr "Période"
 
 #: app/templates/vehicle_detail.html
 msgid "Permanently delete this event? This cannot be undone."
@@ -3339,6 +3462,10 @@ msgstr "Reconnexion…"
 msgid "Record #"
 msgstr "N° d’enregistrement"
 
+#: app/templates/add_vehicle_wizard.html app/templates/edit_vehicle.html
+msgid "Record Metric History"
+msgstr "Enregistrer l'historique"
+
 #: app/templates/_vehicle_logs.html
 msgid "Record Type"
 msgstr "Type d’enregistrement"
@@ -3350,6 +3477,26 @@ msgstr "Types d’enregistrement"
 #: app/templates/edit_vehicle.html
 msgid "Record charging sessions for this vehicle."
 msgstr "Enregistrer les sessions de charge de ce véhicule."
+
+#: app/templates/edit_vehicle.html
+msgid ""
+"Record the course of the most important values (state of charge, range, battery "
+"health, voltages, temperatures, odometer) for charts."
+msgstr ""
+"Enregistre l'évolution des principales valeurs (état de charge, autonomie, santé de "
+"la batterie, tensions, températures, compteur kilométrique) pour les graphiques."
+
+#: app/templates/_vehicle_history.html
+msgid "Recorded values"
+msgstr "Valeurs enregistrées"
+
+#: app/templates/_vehicle_history.html
+msgid ""
+"Recorded values of the most important metrics. A gap in a line means the vehicle was "
+"not heard during that time."
+msgstr ""
+"Valeurs enregistrées des principales métriques. Une interruption de la ligne signifie"
+" que le véhicule n'a pas communiqué pendant ce temps."
 
 #: app/templates/_vehicle_logs.html
 msgid "Records"
@@ -3837,6 +3984,14 @@ msgstr "Commence dans la zone délimitée"
 msgid "Starts within radius"
 msgstr "Commence dans le rayon"
 
+#: app/templates/_vehicle_history.html
+msgid "State of charge"
+msgstr "État de charge"
+
+#: app/templates/_vehicle_history.html
+msgid "State of health"
+msgstr "État de santé (SOH)"
+
 #: app/templates/admin_dashboard.html app/templates/autoprovision_management.html
 #: app/templates/security_events_dashboard.html
 msgid "Status"
@@ -3981,6 +4136,10 @@ msgstr "Suspect"
 #: app/templates/base.html
 msgid "Swagger Docs"
 msgstr "Documentation Swagger"
+
+#: app/templates/_vehicle_history.html
+msgid "Switch it on in the vehicle settings."
+msgstr "L'activer dans les paramètres du véhicule."
 
 #: app/templates/admin_dashboard.html
 msgid "System Health"
@@ -4756,7 +4915,7 @@ msgstr "Configuration CLI du serveur V3"
 msgid "V3/MQTT Configuration Details"
 msgstr "Détails de configuration V3/MQTT"
 
-#: app/templates/email/admin_support_mode_enabled.html
+#: app/templates/_vehicle_history.html app/templates/email/admin_support_mode_enabled.html
 #: app/templates/email/admin_support_mode_enabled.txt app/templates/vehicle_detail.html
 msgid "Vehicle"
 msgstr "Véhicule"
@@ -5276,7 +5435,7 @@ msgstr "à l'instant"
 msgid "lines"
 msgstr "lignes"
 
-#: app/templates/vehicle_detail.html
+#: app/templates/_vehicle_history.html app/templates/vehicle_detail.html
 msgid "max"
 msgstr "max"
 
@@ -5284,7 +5443,7 @@ msgstr "max"
 msgid "metrics"
 msgstr "métriques"
 
-#: app/templates/vehicle_detail.html
+#: app/templates/_vehicle_history.html app/templates/vehicle_detail.html
 msgid "min"
 msgstr "min"
 
@@ -5376,6 +5535,12 @@ msgstr "votre@email.com"
 #~ msgid "Battery SOH:"
 #~ msgstr "SOH de la batterie :"
 
+#~ msgid "Charge power"
+#~ msgstr "Puissance de charge"
+
+#~ msgid "Charging & energy"
+#~ msgstr "Charge & énergie"
+
 #~ msgid "Connected"
 #~ msgstr "Connecté"
 
@@ -5387,6 +5552,9 @@ msgstr "votre@email.com"
 
 #~ msgid "Disconnected: "
 #~ msgstr "Déconnecté : "
+
+#~ msgid "Energy charged"
+#~ msgstr "Énergie chargée"
 
 #~ msgid "ID"
 #~ msgstr "ID"

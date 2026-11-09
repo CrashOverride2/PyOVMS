@@ -37,6 +37,7 @@ from .apikeys import router as apikeys_router
 from .security_events import router as security_events_router
 from .device_auth import router as device_auth_router
 from .config_backups import router as config_backups_router
+from .metric_history import router as metric_history_router
 
 router.include_router(users_router)
 router.include_router(users_me_router)
@@ -45,6 +46,7 @@ router.include_router(apikeys_router)
 router.include_router(device_auth_router)
 router.include_router(security_events_router, prefix="/security", tags=["Security Events API"])
 router.include_router(config_backups_router)
+router.include_router(metric_history_router)
 
 
 @router.get("/auth/ping", status_code=200, dependencies=[Depends(require_active_api_user)])
@@ -75,11 +77,13 @@ def api_notification_queue_stats():
     from app.mqtt_notification_subscriber import mqtt_notification_subscriber
     from app.notifications.dispatcher import _retry_scheduler
     from app.notifications.email_queue import mail_queue
+    from app.services.metric_history.recorder import metric_recorder
 
     return {
         "mail": mail_queue.stats(),
         "mqtt": mqtt_notification_subscriber.stats(),
         "push_retries": _retry_scheduler.stats(),
+        "metric_history": metric_recorder.stats(),
     }
 
 

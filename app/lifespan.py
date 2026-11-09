@@ -26,12 +26,15 @@ import datetime
 from app import crud
 from app.services.charge_logger.charge_manager import charge_manager
 from app.services.event_logger.event_manager import event_manager
+from app.services.metric_history import query as metric_history_query
+from app.services.metric_history.recorder import metric_recorder
 from app.security_manager import security_manager, set_notification_function
 from app.security_events import security_event_logger, SecurityEventType
 from app.notifications import send_admin_security_notification
 from app import notifications
 from app.services.vehicle_service import karto_deletion_actor, trigger_karto_vehicle_deletion
 from app.services.mqtt_sync_worker import mqtt_sync_worker
+from app.services.mqtt_retained_purge import retained_purge
 from app.services import support_mode
 
 module_logger = logging.getLogger(__name__)
@@ -237,6 +240,8 @@ def _run_housekeeping_pass(db) -> None:
          "Housekeeping: Closed {n} orphaned charge session(s) no longer recorded."),
         ("close stale vehicle events", lambda: event_manager.check_for_stale_events(db),
          "Housekeeping: Closed {n} orphaned vehicle event(s) no longer recorded."),
+        ("purge expired metric history", lambda: metric_history_query.purge(db),
+         "Housekeeping: Deleted {n} expired metric history row(s)."),
     )
     for label, step, message in steps:
         try:
@@ -471,6 +476,7 @@ async def start_background_tasks(shutdown_event: asyncio.Event) -> list[asyncio.
         asyncio.create_task(periodic_vehicle_data_broadcaster(shutdown_event)),
         asyncio.create_task(periodic_lifecycle_housekeeping(shutdown_event)),
         asyncio.create_task(mqtt_sync_worker.run(shutdown_event)),
+        asyncio.create_task(retained_purge.run(shutdown_event, mqtt_sync_worker.has_pending_work)),
         asyncio.create_task(periodic_support_expiry(shutdown_event)),
     ]
     server_tasks = await start_tcp_server_main()
@@ -499,6 +505,7 @@ async def lifespan(app):
         security_manager.load_from_db()
         module_logger.info("Rate-limiter state restored from database")
 
+        metric_recorder.start()
         _running_tasks = await start_background_tasks(SHUTDOWN_EVENT)
     except BaseException:
         # A startup that fails never reaches the shutdown half below, and the loop it
@@ -512,7 +519,7 @@ async def lifespan(app):
     module_logger.info("Shutting down PyOVMS Server...")
     SHUTDOWN_EVENT.set()
 
-    # Write out queued broker credential changes before the worker task is cancelled
+    # Write out queued broker credential changes before the worker task is cancelled.
     await mqtt_sync_worker.flush()
 
     # Producers first. Everything below can still hand a notification to the fan-out —
@@ -529,6 +536,9 @@ async def lifespan(app):
     await connection_manager.close_all_connections()
 
     await shutdown_tcp_servers()
+
+    # Every producer of metric values is gone: write out what is held.
+    await asyncio.to_thread(metric_recorder.stop)
 
     for task in _running_tasks:
         task.cancel()

@@ -149,6 +149,8 @@ class VehicleInfo(BaseModel):
     notification_preference: Optional[str] = 'v3'
     enable_trip_tracking: bool = False
     enable_charge_logging: bool = False
+    # null while METRIC_HISTORY_ENABLED is off, so clients hide the switch.
+    enable_metric_history: Optional[bool] = False
     badge_count: int = 0
 
     connection_type: Optional[str] = None
@@ -171,6 +173,12 @@ class VehicleInfo(BaseModel):
     class Config:
         from_attributes = True
 
+    @field_validator("enable_metric_history", mode="after")
+    @classmethod
+    def _metric_history_only_while_recorded(cls, value):
+        from app.config import settings
+        return value if settings.METRIC_HISTORY_ENABLED else None
+
 # The vehicle server password is not a display name: it is the HMAC key for the V2
 # handshake *and* the module's Mosquitto password. min_length=1 allowed a one-character
 # secret, which is brute-forceable offline in seconds from a single captured handshake.
@@ -187,6 +195,7 @@ class VehicleCreate(BaseModel):
     notification_preference: Optional[str] = Field('v3', description="For 'both' protocol, which one should send notifications: 'v2' or 'v3'")
     enable_trip_tracking: bool = False
     enable_charge_logging: bool = False
+    enable_metric_history: bool = False
     badge_count: int = 0
     paranoid_token: Optional[str] = Field(None, max_length=64)
     owner_id: Optional[int] = None
@@ -211,6 +220,7 @@ class VehicleUpdate(BaseModel):
     notification_preference: Optional[str] = None
     enable_trip_tracking: Optional[bool] = None
     enable_charge_logging: Optional[bool] = None
+    enable_metric_history: Optional[bool] = None
     badge_count: Optional[int] = None
     paranoid_token: Optional[str] = Field(None, max_length=64, validate_default=False)
 

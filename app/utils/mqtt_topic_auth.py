@@ -12,9 +12,12 @@ metrics, GPS position, charge state, historical records and push notifications a
 
 Binding the vehicle to the owner named in the topic is what closes that gap. Keep the
 check here rather than in each subscriber so both paths cannot drift apart.
+
+The vehicle's protocol is cached beside its owner, see `topic_vehicle_speaks_mqtt()`.
 """
 
 import logging
+import threading
 import time
 from typing import Optional
 
@@ -30,54 +33,96 @@ logger = logging.getLogger(__name__)
 _CACHE_TTL_SECONDS = 300
 _CACHE_MAX_ENTRIES = 10_000
 
-# vehicle_id -> (owner_username or None, monotonic timestamp)
-_owner_cache: dict[str, tuple[Optional[str], float]] = {}
+MQTT_PROTOCOLS = ('v3', 'both')
+
+# vehicle_id -> (owner_username or None, protocol or None, monotonic timestamp)
+_owner_cache: dict[str, tuple[Optional[str], Optional[str], float]] = {}
+_lock = threading.Lock()
+# Bumped by every invalidation; a lookup that started before one stores nothing.
+_generation = 0
 
 
 def clear_cache() -> None:
     """Drop the memoised ownership map (used by tests and on vehicle CRUD changes)."""
-    _owner_cache.clear()
+    global _generation
+    with _lock:
+        _generation += 1
+        _owner_cache.clear()
 
 
-def resolve_owner(db_factory, vehicle_id: str) -> Optional[str]:
-    """Return the owning username for `vehicle_id`, or None if unknown/ownerless."""
+def forget(*vehicle_ids: Optional[str]) -> None:
+    """Drop the cached entries of these vehicles; crud calls it after every commit changing one."""
+    global _generation
+    with _lock:
+        _generation += 1
+        for vehicle_id in vehicle_ids:
+            if vehicle_id:
+                _owner_cache.pop(vehicle_id.upper(), None)
+
+
+def _resolve(db_factory, vehicle_id: str) -> tuple[Optional[str], Optional[str]]:
+    """(owner username, protocol) of `vehicle_id`; (None, None) if unknown."""
     now = time.monotonic()
-    cached = _owner_cache.get(vehicle_id)
-    if cached is not None and now - cached[1] < _CACHE_TTL_SECONDS:
-        return cached[0]
+    with _lock:
+        cached = _owner_cache.get(vehicle_id)
+        generation = _generation
+    if cached is not None and now - cached[2] < _CACHE_TTL_SECONDS:
+        return cached[0], cached[1]
 
     db: Session = db_factory()
     try:
         vehicle_db = crud.vehicle.get_vehicle_by_vehicle_id(db, vehicle_id)
         owner = vehicle_db.owner.username if vehicle_db and vehicle_db.owner else None
+        protocol = vehicle_db.protocol if vehicle_db else None
     finally:
         db.close()
 
-    # Bound the cache: vehicle IDs come straight off the wire, so an attacker naming
-    # random IDs must not be able to grow this dict without limit.
-    if len(_owner_cache) >= _CACHE_MAX_ENTRIES:
-        _owner_cache.clear()
-    _owner_cache[vehicle_id] = (owner, now)
-    return owner
+    with _lock:
+        if generation == _generation:
+            # Bound the cache: vehicle IDs come straight off the wire, so an attacker
+            # naming random IDs must not be able to grow this dict without limit.
+            if len(_owner_cache) >= _CACHE_MAX_ENTRIES:
+                _owner_cache.clear()
+            _owner_cache[vehicle_id] = (owner, protocol, now)
+    return owner, protocol
 
 
-def topic_owner_matches(db_factory, topic_username: str, vehicle_id: str) -> bool:
+def resolve_owner(db_factory, vehicle_id: str) -> Optional[str]:
+    """Return the owning username for `vehicle_id`, or None if unknown/ownerless."""
+    return _resolve(db_factory, vehicle_id)[0]
+
+
+def topic_owner_matches(db_factory, topic_username: str, vehicle_id: str, quiet: bool = False) -> bool:
     """
     True if `vehicle_id` exists and is owned by `topic_username`.
 
     Comparison is case-sensitive on the username because usernames are stored and
     validated verbatim (`^[a-zA-Z0-9_-]+$`); the vehicle id is expected upper-cased by
     the caller, matching how it is persisted.
+
+    `quiet` logs a mismatch at DEBUG (the retained purge's clears).
     """
     owner = resolve_owner(db_factory, vehicle_id)
     if owner is None:
         logger.debug("MQTT: dropping message for unknown or ownerless vehicle '%s'", vehicle_id)
         return False
     if owner != topic_username:
-        logger.warning(
+        (logger.debug if quiet else logger.warning)(
             "MQTT: rejected cross-tenant publish — topic claims owner '%s' but vehicle "
             "'%s' belongs to '%s'. Dropping.",
             topic_username, vehicle_id, owner,
         )
+        return False
+    return True
+
+
+def topic_vehicle_speaks_mqtt(db_factory, topic_username: str, vehicle_id: str, quiet: bool = False) -> bool:
+    """`topic_owner_matches()`, and the vehicle's protocol is 'v3' or 'both'.
+    A V2-only vehicle has no MQTT login, so nothing under its topics is its own."""
+    if not topic_owner_matches(db_factory, topic_username, vehicle_id, quiet=quiet):
+        return False
+    protocol = _resolve(db_factory, vehicle_id)[1]
+    if protocol not in MQTT_PROTOCOLS:
+        logger.debug("MQTT: dropping message for vehicle '%s' with protocol %r", vehicle_id, protocol)
         return False
     return True

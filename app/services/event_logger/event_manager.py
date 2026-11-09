@@ -352,7 +352,24 @@ class EventManager:
         self.active[vehicle_id] = last
         self._write(db, vehicle_id, kind=last.kind, aux_charged=last.aux_charged,
                     source=self._source_label(last))
+        # A reading received during the pause is that event's value as well.
+        self._fill_pending(db, vehicle_id)
         logger.info(f"Vehicle event {last.event_id} of {vehicle_id} continues after a short pause.")
+
+    def _fill_pending(self, db: Session, vehicle_id: str):
+        """Writes pending readings of a held event that already arrived, as `_open` does."""
+        active = self.active.get(vehicle_id)
+        if active is None or not active.pending:
+            return
+        since = active.start_time - datetime.timedelta(seconds=self.HVAC_READING_MAX_AGE_SECONDS)
+        found = {column: value for column, value in
+                 ((column, self._fresh_reading(vehicle_id, name, since))
+                  for name, column in HVAC_READINGS.items() if column in active.pending)
+                 if value is not None}
+        if not found:
+            return
+        self._write(db, vehicle_id, **found)
+        active.pending -= found.keys()
 
     def _adopt(self, db: Session, vehicle_id: str, vehicle_db_id: int, kind: str,
                timestamp: datetime.datetime, retained: bool) -> bool:
@@ -387,6 +404,7 @@ class EventManager:
                 active.kind = models.KIND_CLIMATE
                 active.aux_charged = True
                 self._write(db, vehicle_id, kind=models.KIND_CLIMATE, aux_charged=True)
+            self._fill_pending(db, vehicle_id)
             return True
         return False
 
@@ -426,9 +444,8 @@ class EventManager:
             end_time=end,
             last_activity=end,
             end_soc=_float(metrics.get('v.b.soc')),
-            cabin_temp_end=self._fresh_reading(
-                vehicle_id, 'v.e.cabintemp',
-                active.start_time - datetime.timedelta(seconds=self.HVAC_READING_MAX_AGE_SECONDS)),
+            # Only a reading received during the event.
+            cabin_temp_end=self._fresh_reading(vehicle_id, 'v.e.cabintemp', active.start_time),
             aux_voltage_end=_float(metrics.get('v.b.12v.voltage')),
             aux_charged=active.aux_charged,
             aux_energy_wh=round(active.aux_energy_wh, 1) if active.aux_energy_wh is not None else None,
@@ -468,10 +485,11 @@ class EventManager:
         column = HVAC_READINGS[metric_name]
         if active is None or column not in active.pending:
             return
-        active.pending.discard(column)
         db = SessionLocal()
         try:
             self._write(db, vehicle_id, **{column: reading})
+            # Only after the write, so a failed one stays pending.
+            active.pending.discard(column)
         except Exception as e:
             db.rollback()
             logger.warning(f"Could not record {column} of vehicle event {active.event_id}: {e}")

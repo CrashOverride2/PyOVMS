@@ -136,6 +136,12 @@
                 <span>{{ _('Events') }}</span>
             </button>
             {% endif %}
+            {% if settings.METRIC_HISTORY_ENABLED %}
+            <button type="button" @click="activateHistoryTab" :class="tabClasses.history" data-tab="history" class="tab-btn">
+                <svg class="h-4 w-4 flex-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 3v18h18M7.5 15.75l3.75-4.5 3 3 5.25-6.75"/></svg>
+                <span>{{ _('History') }}</span>
+            </button>
+            {% endif %}
             <button type="button" @click="activateTerminalTab" :class="tabClasses.terminal" data-tab="terminal" class="tab-btn">
                 <svg class="h-4 w-4 flex-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m6.75 7.5 3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0 0 21 18V6a2.25 2.25 0 0 0-2.25-2.25H5.25A2.25 2.25 0 0 0 3 6v12a2.25 2.25 0 0 0 2.25 2.25Z"/></svg>
                 <span>{{ _('Terminal') }}</span>
@@ -201,6 +207,14 @@
             </template>
             {% endif %}
 
+            {% if settings.METRIC_HISTORY_ENABLED %}
+            <template x-if="tabVisibility.history">
+                <div class="tab-content">
+                    {% include '_vehicle_history.html' %}
+                </div>
+            </template>
+            {% endif %}
+
             <template x-if="tabVisibility.cell_stats">
                 <div class="tab-content">
                     {% include '_vehicle_cell_stats.html' %}
@@ -246,6 +260,12 @@
 {% block scripts %}
 {{ super() }}
 <script src="{{ url_for('static', path='/js/vehicle_live_view.js') }}?v={{ asset_version('js/vehicle_live_view.js') }}"></script>
+{% if settings.METRIC_HISTORY_ENABLED %}
+<script src="{{ url_for('static', path='/js/chart.umd.js') }}"></script>
+<script src="{{ url_for('static', path='/js/luxon.min.js') }}"></script>
+<script src="{{ url_for('static', path='/js/chartjs-adapter-luxon.umd.min.js') }}"></script>
+<script src="{{ url_for('static', path='/js/metric_history.js') }}?v={{ asset_version('js/metric_history.js') }}"></script>
+{% endif %}
 <script nonce="{{ request.state.csp_nonce }}">
     const vehicleDetailTranslations = {
         metrics: {
@@ -359,6 +379,106 @@
     const liveView = window.ovmsLiveView.create(vehicleDetailConfig.liveView);
     // Per browser, not per vehicle: the same terminal panel is on every vehicle page.
     const TERMINAL_OUTPUT_HEIGHT_KEY = 'terminal-output-height';
+    // Terminal command history for ↑/↓, newest first, per browser and account.
+    const TERMINAL_HISTORY_KEY = 'terminal-command-history:' + {{ current_user.id | tojson }};
+    const TERMINAL_HISTORY_MAX = 100;
+
+    // Bar chart of the charge and trip statistics (_bar_chart.html), scaled to a round top.
+    const BAR_CHART_TICKS = 4;
+    // Wider than this per bar, the plot scrolls instead of squeezing the columns.
+    const BAR_CHART_MIN_REM_PER_BAR = 2.25;
+    // Beyond this many bars, only every n-th period is labelled on the x axis.
+    const BAR_CHART_MAX_LABELS = 14;
+    const BAR_CLASSES = {
+        normal: 'from-neon-blue/40 to-neon-blue/80 group-hover:to-neon-blue',
+        selected: 'from-neon-blue/60 to-neon-blue shadow-neon-glow-blue',
+        dimmed: 'from-neon-blue/15 to-neon-blue/35 group-hover:to-neon-blue/70'
+    };
+
+    function emptyBarChart() {
+        return {
+            bars: [], ticks: [], hasBars: false, noBars: true, innerStyle: {},
+            hasAverage: false, averageStyle: {}, averageText: ''
+        };
+    }
+
+    function niceBarChartStep(max) {
+        const rough = max / BAR_CHART_TICKS;
+        const magnitude = Math.pow(10, Math.floor(Math.log10(rough)));
+        const step = [1, 2, 2.5, 5, 10].find((m) => m * magnitude >= rough) * magnitude;
+        return step;
+    }
+
+    // items: the periods in display order. opts: value(item) → number,
+    // valueText(item), labelText(item), tickText(number), averageText(number).
+    function buildBarChart(items, opts) {
+        const chart = emptyBarChart();
+        if (!items.length) return chart;
+        const values = items.map((item) => Math.max(0, Number(opts.value(item)) || 0));
+        const max = Math.max(...values);
+        const step = max > 0 ? niceBarChartStep(max) : 1;
+        const top = max > 0 ? Math.ceil(max / step) * step : BAR_CHART_TICKS;
+        const pct = (v) => (v / top) * 100;
+        const labelEvery = Math.ceil(items.length / BAR_CHART_MAX_LABELS);
+
+        chart.ticks = [];
+        for (let v = 0; v <= top + step / 2; v += step) {
+            chart.ticks.push({
+                id: `t-${v}`,
+                text: opts.tickText(v),
+                style: { bottom: `${pct(v)}%` },
+                lineClass: v === 0 ? 'border-transparent' : 'border-border-color/50'
+            });
+        }
+        chart.bars = items.map((item, index) => {
+            const height = values[index] <= 0 ? 0 : Math.max(0.75, pct(values[index]));
+            // The newest period is last; labelled from the end, it always carries one.
+            const labelled = (items.length - 1 - index) % labelEvery === 0;
+            return {
+                id: `b-${index}`,
+                index,
+                barStyle: { height: `${height}%` },
+                barClass: BAR_CLASSES.normal,
+                valueStyle: { bottom: `calc(${height}% + 4px)` },
+                valueClass: 'opacity-0 group-hover:opacity-100',
+                valueText: opts.valueText(item),
+                labelText: labelled ? opts.labelText(item) : '',
+                labelClass: ''
+            };
+        });
+        chart.hasBars = true;
+        chart.noBars = false;
+        chart.innerStyle = { minWidth: `${items.length * BAR_CHART_MIN_REM_PER_BAR}rem` };
+        if (items.length >= 2) {
+            const average = values.reduce((a, b) => a + b, 0) / values.length;
+            chart.hasAverage = average > 0;
+            chart.averageStyle = { bottom: `${pct(average)}%` };
+            chart.averageText = opts.averageText(average);
+        }
+        return chart;
+    }
+
+    // The selected bar keeps its value label and full colour, the others step back.
+    function applyBarChartSelection(chart, selectedIndex) {
+        const hasSelection = selectedIndex !== null && selectedIndex !== undefined;
+        chart.bars.forEach((bar) => {
+            const selected = hasSelection && bar.index === selectedIndex;
+            bar.barClass = selected ? BAR_CLASSES.selected : (hasSelection ? BAR_CLASSES.dimmed : BAR_CLASSES.normal);
+            bar.valueClass = selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100';
+            bar.labelClass = selected ? 'text-text-primary font-semibold' : '';
+        });
+    }
+
+    // "Okt. 2026" → "Okt.\n2026": month and year on two lines under a narrow bar.
+    // Axis and value figures: whole numbers, the page language's grouping.
+    function formatAxisNumber(v) {
+        return Number(v).toLocaleString(vehicleDetailConfig.liveView.lang, { maximumFractionDigits: v < 10 ? 1 : 0 });
+    }
+
+    function twoLineLabel(text) {
+        const at = text.lastIndexOf(' ');
+        return at > 0 ? `${text.slice(0, at)}\n${text.slice(at + 1)}` : text;
+    }
 
     function createStatsState() {
         return {
@@ -374,8 +494,7 @@
             showError: false,
             hasStats: false,
             displayPeriods: [],
-            hasDisplayPeriods: false,
-            noDisplayPeriods: true,
+            chart: emptyBarChart(),
             viewButtonClasses: {
                 daily: 'px-2 py-1 rounded-md transition-colors',
                 weekly: 'px-2 py-1 rounded-md transition-colors',
@@ -470,8 +589,7 @@
             buildDisplayState() {
                 if (!this.stats || !this.stats.total) {
                     this.displayPeriods = [];
-                    this.hasDisplayPeriods = false;
-                    this.noDisplayPeriods = true;
+                    this.chart = emptyBarChart();
                     this.selectedPeriod = null;
                     this.updateSelectedPeriodDisplay();
                     this.lifetimeTotalDistanceText = 'N/A';
@@ -486,12 +604,8 @@
                 }
 
                 const statsForView = Array.isArray(this.stats[this.currentView]) ? this.stats[this.currentView] : [];
-                const maxDistance = statsForView.length > 0
-                    ? Math.max(...statsForView.map((p) => Number(p.total_distance_km) || 0), 1)
-                    : 1;
                 this.displayPeriods = statsForView.map((period, index) => {
                     const totalDistance = Number(period.total_distance_km) || 0;
-                    const height = totalDistance <= 0 ? 0 : Math.max(1, (totalDistance / maxDistance) * 100);
                     const totalEnergy = period.total_energy_used_kwh != null ? Number(period.total_energy_used_kwh) : null;
                     const totalSocUsed = period.total_soc_used != null ? Number(period.total_soc_used) : null;
                     return {
@@ -508,12 +622,19 @@
                         totalEnergyKwh: totalEnergy,
                         totalSocUsed: totalSocUsed,
                         distanceText: this.formatDistance(totalDistance),
-                        periodLabelText: this.formatPeriodLabel(period.period),
-                        barStyle: { height: `${height}%` }
+                        periodLabelText: this.formatPeriodLabel(period.period)
                     };
                 });
-                this.hasDisplayPeriods = this.displayPeriods.length > 0;
-                this.noDisplayPeriods = !this.hasDisplayPeriods;
+                // Measured in the unit shown, so the grid lines fall on round miles too.
+                const toUnit = (km) => vehicleDetailConfig.userPrefersImperial ? km * KM_TO_MI : km;
+                const unit = vehicleDetailConfig.userPrefersImperial ? 'mi' : 'km';
+                this.chart = buildBarChart(this.displayPeriods, {
+                    value: (p) => toUnit(p.totalDistanceKm),
+                    valueText: (p) => p.distanceText,
+                    labelText: (p) => twoLineLabel(p.periodLabelText),
+                    tickText: (v) => formatAxisNumber(v),
+                    averageText: (v) => `Ø ${formatAxisNumber(v)} ${unit}`
+                });
 
                 const total = this.stats.total;
                 this.lifetimeTotalDistanceText = this.formatDistance(total.total_distance_km);
@@ -529,15 +650,18 @@
             },
 
             selectPeriod(event) {
-                const indexStr = event?.currentTarget?.dataset?.periodIndex;
+                const indexStr = event?.currentTarget?.dataset?.barIndex;
                 if (indexStr === undefined) return;
                 const index = parseInt(indexStr, 10);
                 if (Number.isNaN(index)) return;
-                this.selectedPeriod = this.displayPeriods[index] || null;
+                // A second click on the selected bar clears the selection.
+                const current = this.displayPeriods[index] || null;
+                this.selectedPeriod = current === this.selectedPeriod ? null : current;
                 this.updateSelectedPeriodDisplay();
             },
 
             updateSelectedPeriodDisplay() {
+                applyBarChartSelection(this.chart, this.selectedPeriod ? this.selectedPeriod.index : null);
                 if (!this.selectedPeriod) {
                     this.selectedPeriodDetailVisible = false;
                     this.selectedPeriodPromptVisible = true;
@@ -624,7 +748,7 @@
             showError: false,
             hasStats: false,
             monthlyBars: [],
-            noMonthlyData: true,
+            chart: emptyBarChart(),
             lifetimeTotalChargesText: '0',
             lifetimeTotalEnergyText: 'N/A',
             lifetimeTotalDurationText: 'N/A',
@@ -642,11 +766,6 @@
                 this.hasBeenInitialized = true; this.vehicleId = vehicleId;
                 this.selectMonth = this.selectMonth.bind(this);
                 this.fetchStats();
-            },
-            get maxEnergy() {
-                if (!this.stats || !this.stats.monthly.length) return 0;
-                const max = Math.max(...this.stats.monthly.map(p => p.total_energy_kwh));
-                return max > 0 ? max : 1;
             },
             async fetchStats() {
                 this.isLoading = true; this.error = null; this.selectedMonth = null;
@@ -675,32 +794,31 @@
             buildDisplayState() {
                 if (!this.stats || !this.stats.total) {
                     this.monthlyBars = [];
-                    this.noMonthlyData = true;
+                    this.chart = emptyBarChart();
                     this.selectedMonthDetailVisible = false;
                     this.selectedMonthPromptVisible = true;
                     return;
                 }
 
                 const monthly = Array.isArray(this.stats.monthly) ? this.stats.monthly : [];
-                const maxEnergy = monthly.length > 0
-                    ? Math.max(...monthly.map((m) => Number(m.total_energy_kwh) || 0), 1)
-                    : 1;
-
                 this.monthlyBars = monthly.map((month, index) => {
                     const energy = Number(month.total_energy_kwh) || 0;
-                    const height = energy <= 0 ? 0 : Math.max(1, (energy / maxEnergy) * 100);
                     return {
                         id: `m-${index}`,
                         index,
                         period: month.period,
                         totalCharges: month.total_charges,
                         totalEnergyKwh: energy,
-                        energyShortText: this.formatEnergy(energy, true),
-                        periodLabelText: this.formatPeriodLabel(month.period),
-                        barStyle: { height: `${height}%` }
+                        periodLabelText: this.formatPeriodLabel(month.period)
                     };
                 });
-                this.noMonthlyData = this.monthlyBars.length === 0;
+                this.chart = buildBarChart(this.monthlyBars, {
+                    value: (m) => m.totalEnergyKwh,
+                    valueText: (m) => `${formatAxisNumber(m.totalEnergyKwh)} kWh · ${m.totalCharges ?? 0}×`,
+                    labelText: (m) => twoLineLabel(m.periodLabelText),
+                    tickText: (v) => formatAxisNumber(v),
+                    averageText: (v) => `Ø ${formatAxisNumber(v)} kWh`
+                });
 
                 const total = this.stats.total;
                 this.lifetimeTotalChargesText = String(total.total_charges ?? 0);
@@ -714,14 +832,17 @@
                 this.updateSelectedMonthDisplay();
             },
             selectMonth(event) {
-                const indexStr = event?.currentTarget?.dataset?.monthIndex;
+                const indexStr = event?.currentTarget?.dataset?.barIndex;
                 if (indexStr === undefined) return;
                 const index = parseInt(indexStr, 10);
                 if (Number.isNaN(index)) return;
-                this.selectedMonth = this.monthlyBars[index] || null;
+                // A second click on the selected bar clears the selection.
+                const current = this.monthlyBars[index] || null;
+                this.selectedMonth = current === this.selectedMonth ? null : current;
                 this.updateSelectedMonthDisplay();
             },
             updateSelectedMonthDisplay() {
+                applyBarChartSelection(this.chart, this.selectedMonth ? this.selectedMonth.index : null);
                 if (!this.selectedMonth) {
                     this.selectedMonthDetailVisible = false;
                     this.selectedMonthPromptVisible = true;
@@ -735,10 +856,6 @@
                 this.selectedMonthTitleText = `${this.t.detailsFor} ${this.formatPeriodLabel(this.selectedMonth.period, true)}`;
                 this.selectedMonthChargesText = String(this.selectedMonth.totalCharges ?? 0);
                 this.selectedMonthEnergyText = this.formatEnergy(this.selectedMonth.totalEnergyKwh);
-            },
-            getBarHeight(energy) {
-                if (this.maxEnergy === 0 || energy === 0) return 0;
-                return Math.max(1, (energy / this.maxEnergy) * 100);
             },
             formatPeriodLabel(dateStr, long = false) {
                 if (!dateStr) return '';
@@ -2100,6 +2217,7 @@ function createTripsState() {
                 search: '',
                 charges: '',
                 events: '',
+                history: '',
                 terminal: '',
                 cell_stats: '',
                 metrics: '',
@@ -2115,6 +2233,7 @@ function createTripsState() {
                 search: false,
                 charges: false,
                 events: false,
+                history: false,
                 terminal: false,
                 cell_stats: false,
                 metrics: false,
@@ -2146,6 +2265,7 @@ function createTripsState() {
             terminalUi: {
                 inputDisabled: true,
                 sendDisabled: true,
+                hasHistory: false,
                 inputPlaceholder: vehicleDetailTranslations.placeholders.v2_offline,
                 // {} keeps the h-64 default; { height: '<px>' } once the user has dragged
                 // the handle. An object, never a string: Alpine writes a string with
@@ -2166,7 +2286,12 @@ function createTripsState() {
                 showSaveForm: false,
                 saveDisabled: true,
                 hasError: false,
-                error: ''
+                error: '',
+                // In edit mode the chips do not send.
+                editMode: false,
+                showEditToggle: false,
+                showEditLabel: true,
+                chipSendClass: ''
             },
             metricsUi: {
                 showSourceSwitcher: false,
@@ -2202,7 +2327,7 @@ function createTripsState() {
             },
             commandHistory: [], currentCommand: '', promptText: '> ', isSubmitting: false, csrfToken: '{{ csrf_token }}',
             nextCommandLineId: 1,
-            sentCommandHistory: [], sentCommandHistoryIndex: -1, selectedTerminalProtocol: 'v2',
+            sentCommandHistory: [], sentCommandHistoryIndex: -1, sentCommandDraft: '', selectedTerminalProtocol: 'v2',
             metricsSource: 'v2',
             get isMetricsSourceV2() { return this.metricsSource === 'v2'; },
             get isMetricsSourceV3() { return this.metricsSource === 'v3'; },
@@ -2243,6 +2368,7 @@ function createTripsState() {
                 this.updateTabVisibility();
                 this.refreshOverviewDerived();
                 this.restoreTerminalOutputHeight();
+                this.restoreCommandHistory();
                 this.refreshTerminalUi();
                 this.refreshMetricsUi();
                 this.refreshCellStatsView();
@@ -2377,7 +2503,7 @@ function createTripsState() {
             },
 
             updateTabClasses() {
-                const tabs = ['overview', 'trips', 'search', 'charges', 'events', 'terminal', 'cell_stats', 'metrics', 'logs', 'notifications', 'support'];
+                const tabs = ['overview', 'trips', 'search', 'charges', 'events', 'history', 'terminal', 'cell_stats', 'metrics', 'logs', 'notifications', 'support'];
                 for (const tab of tabs) {
                     this.tabClasses[tab] = this.activeTab === tab ? 'tab-btn-active' : '';
                 }
@@ -2386,7 +2512,7 @@ function createTripsState() {
                 this.cellStatsTabButtonClass = this.hasCellStatsAvailable ? this.tabClasses.cell_stats : 'hidden';
             },
             updateTabVisibility() {
-                const tabs = ['overview', 'trips', 'search', 'charges', 'events', 'terminal', 'cell_stats', 'metrics', 'logs', 'notifications', 'support'];
+                const tabs = ['overview', 'trips', 'search', 'charges', 'events', 'history', 'terminal', 'cell_stats', 'metrics', 'logs', 'notifications', 'support'];
                 for (const tab of tabs) {
                     this.tabVisibility[tab] = this.activeTab === tab;
                 }
@@ -2459,6 +2585,7 @@ function createTripsState() {
                 const hasCommand = this.currentCommand && this.currentCommand.trim().length > 0;
                 this.terminalUi.inputDisabled = this.isSubmitting || !isOnline;
                 this.terminalUi.sendDisabled = this.isSubmitting || !isOnline || !hasCommand;
+                this.terminalUi.hasHistory = this.sentCommandHistory.length > 0;
                 if (isOnline) {
                     this.terminalUi.inputPlaceholder = this.t.placeholders.online;
                 } else if (this.selectedTerminalProtocol === 'v2') {
@@ -2519,10 +2646,16 @@ function createTripsState() {
             refreshFavoritesUi() {
                 const ui = this.favoritesUi;
                 const hasCommand = this.currentCommand && this.currentCommand.trim().length > 0;
-                ui.sendDisabled = this.isSubmitting || !this.isTerminalProtocolOnline();
+                ui.hasFavorites = this.commandFavorites.length > 0;
+                if (!ui.hasFavorites) ui.editMode = false;
+                ui.showEditToggle = ui.hasFavorites;
+                ui.showEditLabel = !ui.editMode;
+                ui.sendDisabled = ui.editMode || this.isSubmitting || !this.isTerminalProtocolOnline();
+                ui.chipSendClass = ui.editMode
+                    ? 'text-text-secondary cursor-default'
+                    : 'text-neon-blue hover:bg-neon-blue/20 disabled:opacity-40 disabled:cursor-not-allowed';
                 ui.saveButtonDisabled = ui.showSaveForm || !hasCommand
                     || this.commandFavorites.length >= vehicleDetailConfig.maxCommandFavorites;
-                ui.hasFavorites = this.commandFavorites.length > 0;
                 ui.saveDisabled = this.isSavingFavorite
                     || !this.favoriteDraft.label.trim() || !this.favoriteDraft.command.trim();
                 ui.hasError = ui.error !== '';
@@ -2578,6 +2711,10 @@ function createTripsState() {
                 this.isSavingFavorite = false;
                 this.refreshFavoritesUi();
             },
+            toggleFavoritesEditMode() {
+                this.favoritesUi.editMode = !this.favoritesUi.editMode;
+                this.refreshFavoritesUi();
+            },
             findFavoriteFromEvent(event) {
                 const id = event?.currentTarget?.dataset?.favoriteId;
                 if (!id) return null;
@@ -2588,6 +2725,7 @@ function createTripsState() {
                 if (favorite) this.sendTerminalCommand(favorite.command);
             },
             async deleteFavorite(event) {
+                if (!this.favoritesUi.editMode) return;
                 const favorite = this.findFavoriteFromEvent(event);
                 if (!favorite) return;
                 try {
@@ -2942,7 +3080,7 @@ function createTripsState() {
                 const cmdToSend = this.selectedTerminalProtocol === 'v2' ? finalCmd : originalCmd;
 
                 this.appendCommandLine('command', this.promptText + originalCmd);
-                if (!this.sentCommandHistory.includes(originalCmd)) this.sentCommandHistory.unshift(originalCmd);
+                this.rememberCommand(originalCmd);
                 this.$nextTick(() => this.scrollToBottom());
 
                 try {
@@ -2973,14 +3111,55 @@ function createTripsState() {
                 this.$nextTick(() => { this.scrollToBottom(); if (this.$refs.commandInput) this.$refs.commandInput.focus(); });
             },
             scrollToBottom() { if (this.$refs.terminalOutput) this.$refs.terminalOutput.scrollTop = this.$refs.terminalOutput.scrollHeight; },
-            showPreviousCommand() { if (this.sentCommandHistory.length > 0 && this.sentCommandHistoryIndex < this.sentCommandHistory.length - 1) { this.sentCommandHistoryIndex++; this.currentCommand = this.sentCommandHistory[this.sentCommandHistoryIndex]; } },
-            showNextCommand() { if (this.sentCommandHistoryIndex > 0) { this.sentCommandHistoryIndex--; this.currentCommand = this.sentCommandHistory[this.sentCommandHistoryIndex]; } else if (this.sentCommandHistoryIndex <= 0) { this.sentCommandHistoryIndex = -1; this.currentCommand = ""; } },
+            // --- command history: ↑/↓ like a shell, kept in localStorage ---
+            // Newest first, without duplicates.
+            rememberCommand(command) {
+                this.sentCommandHistory = [command, ...this.sentCommandHistory.filter((c) => c !== command)]
+                    .slice(0, TERMINAL_HISTORY_MAX);
+                this.sentCommandHistoryIndex = -1;
+                this.sentCommandDraft = '';
+                try { localStorage.setItem(TERMINAL_HISTORY_KEY, JSON.stringify(this.sentCommandHistory)); } catch (e) { /* private mode, quota */ }
+            },
+            restoreCommandHistory() {
+                let stored = null;
+                try { stored = JSON.parse(localStorage.getItem(TERMINAL_HISTORY_KEY) || 'null'); } catch (e) { /* private mode, damaged entry */ }
+                if (Array.isArray(stored)) {
+                    this.sentCommandHistory = stored.filter((c) => typeof c === 'string' && c.trim() !== '').slice(0, TERMINAL_HISTORY_MAX);
+                }
+            },
+            clearCommandHistory() {
+                this.sentCommandHistory = [];
+                this.sentCommandHistoryIndex = -1;
+                this.sentCommandDraft = '';
+                try { localStorage.removeItem(TERMINAL_HISTORY_KEY); } catch (e) { /* private mode */ }
+                this.refreshTerminalUi();
+            },
+            recallCommand(index) {
+                this.sentCommandHistoryIndex = index;
+                this.currentCommand = index < 0 ? this.sentCommandDraft : this.sentCommandHistory[index];
+                // Cursor to the end, as in a shell.
+                this.$nextTick(() => {
+                    const input = this.$refs.commandInput;
+                    if (input) { const end = input.value.length; input.setSelectionRange(end, end); }
+                });
+            },
+            showPreviousCommand() {
+                if (this.sentCommandHistoryIndex >= this.sentCommandHistory.length - 1) return;
+                // What was typed before ↑ is kept and comes back with ↓ past the newest.
+                if (this.sentCommandHistoryIndex < 0) this.sentCommandDraft = this.currentCommand;
+                this.recallCommand(this.sentCommandHistoryIndex + 1);
+            },
+            showNextCommand() {
+                if (this.sentCommandHistoryIndex < 0) return;
+                this.recallCommand(this.sentCommandHistoryIndex - 1);
+            },
             handleCommandInput(event) { this.currentCommand = event?.target?.value || ''; },
             activateOverviewTab() { this.activeTab = 'overview'; },
             activateTripsTab() { this.activeTab = 'trips'; },
             activateSearchTab() { this.activeTab = 'search'; },
             activateChargesTab() { this.activeTab = 'charges'; },
             activateEventsTab() { this.activeTab = 'events'; },
+            activateHistoryTab() { this.activeTab = 'history'; },
             activateTerminalTab() { this.activeTab = 'terminal'; },
             activateCellStatsTab() { if (!this.cellStatsTabDisabled) this.activeTab = 'cell_stats'; },
             activateMetricsTab() { this.activeTab = 'metrics'; },

@@ -13,6 +13,7 @@ import re
 import secrets
 from pydantic import ValidationError
 
+from app.config import settings
 from app.database import get_db
 from app.connection_manager import manager
 from app import crud
@@ -183,6 +184,7 @@ def ui_add_vehicle_submit_route(
     notification_preference: Optional[str] = Form('v3'),
     enable_trip_tracking: bool = Form(False),
     enable_charge_logging: bool = Form(False),
+    enable_metric_history: bool = Form(False),
     paranoid_token: Optional[str] = Form(None),
     owner_id: Optional[int] = Form(None),
     csrf_token: str = Form(...),
@@ -227,6 +229,7 @@ def ui_add_vehicle_submit_route(
             module_password=module_password, owner_id=owner_id_to_use, protocol=protocol,
             notification_preference=notification_preference, enable_trip_tracking=enable_trip_tracking,
             enable_charge_logging=enable_charge_logging,
+            enable_metric_history=enable_metric_history,
             paranoid_token=paranoid_token
         )
     except ValidationError as e:
@@ -293,6 +296,7 @@ def ui_edit_vehicle_submit_route(
     protocol: str = Form('both'), notification_preference: Optional[str] = Form('v3'),
     enable_trip_tracking: bool = Form(False),
     enable_charge_logging: bool = Form(False),
+    enable_metric_history: bool = Form(False),
     paranoid_token: Optional[str] = Form(None),
     csrf_token: str = Form(...),
     db: Session = Depends(get_db),
@@ -329,6 +333,9 @@ def ui_edit_vehicle_submit_route(
         "enable_trip_tracking": enable_trip_tracking,
         "enable_charge_logging": enable_charge_logging,
     }
+    # The checkbox is hidden otherwise, and the default would clear the opt-in.
+    if settings.METRIC_HISTORY_ENABLED:
+        update_payload["enable_metric_history"] = enable_metric_history
     if server_password: update_payload["server_password"] = server_password
 
     try:

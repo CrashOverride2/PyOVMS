@@ -129,6 +129,8 @@ V3 support is enabled by setting **both** `MQTT_PASSWD_FILE` and `MQTT_ACL_FILE`
 | `MQTT_BACKEND_NOTIFY_SUB_PASS` | Password for the notification subscriber. | Auto-generated |
 | `MQTT_BACKEND_INTERACTIVE_USER` | Username for the interactive command client. | `"pyovms_interactive"` |
 | `MQTT_BACKEND_INTERACTIVE_PASS` | Password for the interactive client. | Auto-generated |
+| `MQTT_BACKEND_RETAIN_PURGE_USER` | Account that deletes the retained messages of vehicles this server no longer has (`topic readwrite ovms/#`). | `"pyovms_retain_purge"` |
+| `MQTT_BACKEND_RETAIN_PURGE_PASS` | Its password. Unset: retained data of deleted vehicles stays on the broker. | Auto-generated |
 
 → **[MQTT Setup Guide](MQTT_SETUP.md)**
 

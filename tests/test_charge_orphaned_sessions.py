@@ -525,7 +525,7 @@ def test_the_subscriber_passes_the_retained_flag_on(monkeypatch):
     from app import mqtt_metrics_subscriber as sub_module
 
     calls = []
-    monkeypatch.setattr(sub_module.mqtt_topic_auth, "topic_owner_matches", lambda *a, **k: True)
+    monkeypatch.setattr(sub_module.mqtt_topic_auth, "topic_vehicle_speaks_mqtt", lambda *a, **k: True)
     monkeypatch.setattr(sub_module.metrics_manager, "update_metric", lambda *a, **k: True)
     monkeypatch.setattr(sub_module.charge_manager, "process_metric",
                         lambda *a, **k: calls.append(k.get("retained")))

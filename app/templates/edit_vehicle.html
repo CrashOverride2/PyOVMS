@@ -169,6 +169,13 @@
                                     <label for="enable_charge_logging" class="ml-2 block text-sm text-text-primary">{{ _('Enable Charge Logging') }}</label>
                                 </div>
                                  <p class="text-xs text-gray-400 mt-1 ml-6">{{ _('Record charging sessions for this vehicle.') }}</p>
+                                {% if settings.METRIC_HISTORY_ENABLED %}
+                                <div class="flex items-center">
+                                    <input id="enable_metric_history" name="enable_metric_history" type="checkbox" value="true" {% if vehicle.enable_metric_history %}checked{% endif %} class="h-4 w-4 text-neon-blue border-gray-500 rounded focus:ring-neon-blue">
+                                    <label for="enable_metric_history" class="ml-2 block text-sm text-text-primary">{{ _('Record Metric History') }}</label>
+                                </div>
+                                <p class="text-xs text-gray-400 mt-1 ml-6">{{ _('Record the course of the most important values (state of charge, range, battery health, voltages, temperatures, odometer) for charts.') }}</p>
+                                {% endif %}
                             </div>
                         </div>
                     </div>

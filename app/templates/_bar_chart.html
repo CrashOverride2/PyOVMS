@@ -1,0 +1,53 @@
+{# Bar chart for the charge and trip statistics. `state` is the Alpine path of the
+   object buildBarChart() fills; every class and style is precomputed there (CSP build). #}
+{% macro bar_chart(state, select_handler, empty_text) %}
+<div class="bg-card-bg rounded-md border border-border-color p-4 h-full flex flex-col">
+    <div x-show="{{ state }}.hasBars" class="flex-1 min-h-0 flex">
+        {# y axis: outside the scroller so it stays put; the spacer matches the label row #}
+        <div class="w-11 shrink-0 flex flex-col">
+            <div class="relative flex-1 mt-6">
+                <template x-for="tick in {{ state }}.ticks" :key="tick.id">
+                    <span class="absolute right-2 translate-y-1/2 text-[10px] leading-none text-text-secondary tabular-nums"
+                        :style="tick.style" x-text="tick.text"></span>
+                </template>
+            </div>
+            <div class="h-9"></div>
+        </div>
+        <div class="flex-1 min-w-0 overflow-x-auto custom-scrollbar">
+            <div class="h-full flex flex-col" :style="{{ state }}.innerStyle">
+                <div class="relative flex-1 mt-6">
+                    <template x-for="tick in {{ state }}.ticks" :key="tick.id">
+                        <div class="absolute inset-x-0 border-t pointer-events-none" :class="tick.lineClass" :style="tick.style"></div>
+                    </template>
+                    <div x-show="{{ state }}.hasAverage"
+                        class="absolute inset-x-0 border-t border-dashed border-neon-yellow/50 pointer-events-none z-10"
+                        :style="{{ state }}.averageStyle">
+                        <span class="absolute right-0 -top-4 px-1 text-[10px] leading-4 text-neon-yellow/80 bg-card-bg/80 rounded tabular-nums"
+                            x-text="{{ state }}.averageText"></span>
+                    </div>
+                    <div class="absolute inset-0 flex items-end gap-1.5">
+                        <template x-for="bar in {{ state }}.bars" :key="bar.id">
+                            <div class="group relative flex-1 h-full flex flex-col items-center justify-end cursor-pointer"
+                                @click="{{ select_handler }}" :data-bar-index="bar.index">
+                                <span class="absolute left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-dark-bg/90 border border-border-color text-[11px] leading-tight text-text-primary whitespace-nowrap tabular-nums pointer-events-none transition-opacity z-20"
+                                    :class="bar.valueClass" :style="bar.valueStyle" x-text="bar.valueText"></span>
+                                <div class="w-full max-w-[2.75rem] rounded-t bg-gradient-to-t transition-all duration-300"
+                                    :class="bar.barClass" :style="bar.barStyle"></div>
+                            </div>
+                        </template>
+                    </div>
+                </div>
+                <div class="h-9 flex gap-1.5 border-t border-border-color">
+                    <template x-for="bar in {{ state }}.bars" :key="bar.id">
+                        <div class="flex-1 pt-1 text-center text-[10px] leading-tight text-text-secondary whitespace-pre-line"
+                            :class="bar.labelClass" x-text="bar.labelText"></div>
+                    </template>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div x-show="{{ state }}.noBars" class="flex items-center justify-center flex-1 text-text-secondary">
+        <p>{{ empty_text }}</p>
+    </div>
+</div>
+{% endmacro %}

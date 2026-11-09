@@ -13,6 +13,7 @@ from app.metrics_manager import metrics_manager
 from app.utils import mqtt_topic_auth
 from app.services.charge_logger.charge_manager import charge_manager
 from app.services.event_logger.event_manager import event_manager
+from app.services.metric_history.recorder import metric_recorder
 logger = logging.getLogger(__name__)
 
 class MqttMetricsSubscriber:
@@ -149,8 +150,10 @@ class MqttMetricsSubscriber:
 
             # The broker only restricts the topic *prefix* an account may publish under,
             # so the owner segment must be checked against the DB here — otherwise any
-            # user with an API key can write metrics into someone else's vehicle.
-            if not mqtt_topic_auth.topic_owner_matches(self._SessionLocal, topic_username, vehicle_id):
+            # user with an API key can write metrics into someone else's vehicle. And
+            # only a V3/both vehicle: a V2 one has no MQTT login.
+            if not mqtt_topic_auth.topic_vehicle_speaks_mqtt(self._SessionLocal, topic_username, vehicle_id,
+                                                             quiet=not msg.payload):
                 return
 
             metric_name = ".".join(parts[4:])
@@ -174,6 +177,10 @@ class MqttMetricsSubscriber:
             timestamp = self._resolve_timestamp(
                 vehicle_id, metric_name, metric_value, msg.retain, now_utc
             )
+
+            # Memory only; the writer thread puts it in the database.
+            metric_recorder.process(vehicle_id, metric_name, metric_value, timestamp,
+                                    source="v3", retained=msg.retain)
 
             if metric_changed or not msg.retain:
                 # Retained is passed on: its value is the module's last publish, its
@@ -246,7 +253,8 @@ class MqttMetricsSubscriber:
         # the hundreds of event names nothing here records.
         if not event_manager.wants_event(event_name):
             return
-        if not mqtt_topic_auth.topic_owner_matches(self._SessionLocal, topic_username, vehicle_id):
+        if not mqtt_topic_auth.topic_vehicle_speaks_mqtt(self._SessionLocal, topic_username, vehicle_id,
+                                                         quiet=not msg.payload):
             return
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         timestamp = self._resolve_timestamp(vehicle_id, event_name, None, False, now_utc)

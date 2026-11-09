@@ -118,7 +118,7 @@ class Settings(BaseSettings):
     TCP_PORT: int = 6867
     TCP_SSL_PORT: int = 6870
     HTTP_PORT: int = 8000 
-    SERVER_VERSION: str = "2.6.2" 
+    SERVER_VERSION: str = "2.7.0"
     SERVER_BASE_URL: str = "http://localhost:8000"
 
     SSL_CERT_FILE: Optional[str] = "cert.pem"
@@ -129,6 +129,19 @@ class Settings(BaseSettings):
     TIMEOUT_TCP_INITIAL_AUTH: int = 60
     TIMEOUT_CHARGE_IDLE: int = 1800
     TCP_IDLE_CHECK_INTERVAL: int = 60
+
+    # Metric history; DAILY_RETENTION_DAYS 0 = kept for good.
+    METRIC_HISTORY_ENABLED: bool = True
+    METRIC_HISTORY_RETENTION_DAYS: int = 90
+    METRIC_HISTORY_DAILY_RETENTION_DAYS: int = 0
+    # One row per metric per interval: parked / driving or charging.
+    METRIC_HISTORY_MIN_INTERVAL_SECONDS: int = 300
+    METRIC_HISTORY_ACTIVE_INTERVAL_SECONDS: int = 60
+    METRIC_HISTORY_HEARTBEAT_SECONDS: int = 3600
+    METRIC_HISTORY_SILENCE_SECONDS: int = 1200
+    # A `both` vehicle's V2 values count only after V3 has been silent this long.
+    METRIC_HISTORY_V2_FALLBACK_SECONDS: int = 900
+    METRIC_HISTORY_FLUSH_SECONDS: int = 30
 
     TCP_KEEPIDLE: int = 240
     TCP_KEEPINTVL: int = 240
@@ -229,6 +242,9 @@ class Settings(BaseSettings):
     MQTT_BACKEND_NOTIFY_SUB_PASS: Optional[str] = "changeme_notify_sub_password"
     MQTT_BACKEND_INTERACTIVE_USER: Optional[str] = "pyovms_interactive"
     MQTT_BACKEND_INTERACTIVE_PASS: Optional[str] = "changeme_interactive_password"
+    # Deletes retained data of removed vehicles (`topic readwrite ovms/#`). No password = off.
+    MQTT_BACKEND_RETAIN_PURGE_USER: Optional[str] = "pyovms_retain_purge"
+    MQTT_BACKEND_RETAIN_PURGE_PASS: Optional[str] = None
     MQTT_INTERACTIVE_CLIENT_ID_PREFIX: str = "term"
     
     # Target of the "Source Code" link in the page footer. PyOVMS is GPL-3.0, which

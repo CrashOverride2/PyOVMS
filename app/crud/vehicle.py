@@ -7,7 +7,10 @@ from typing import Dict, Iterable, Optional, List
 from app.models import db as models_db
 from app.models import api as models_api
 from app.services.mqtt_sync_worker import mqtt_sync_worker
+from app.services.mqtt_retained_purge import retained_purge
 from app.utils.crypto import encrypt_data
+from app.utils import mqtt_topic_auth
+from app.services.metric_history.recorder import metric_recorder
 from app.websocket_manager import manager as websocket_manager, vehicle_topic
 
 logger = logging.getLogger(__name__)
@@ -72,7 +75,9 @@ def create_vehicle(db: Session, vehicle_in: models_api.VehicleCreate, owner_id: 
     db.add(db_vehicle)
     db.commit()
     db.refresh(db_vehicle)
-    
+    # A message naming the id before it existed cached "unknown".
+    mqtt_topic_auth.forget(db_vehicle.vehicle_id)
+
     if db_vehicle.protocol in ('v3', 'both'):
         mqtt_sync_worker.mark_vehicle_dirty(db_vehicle.vehicle_id)
 
@@ -102,18 +107,31 @@ def update_vehicle(db: Session, vehicle_db_id: int, vehicle_in: models_api.Vehic
     db_vehicle.updated_at = datetime.datetime.now(datetime.timezone.utc)
     db.commit()
     db.refresh(db_vehicle)
-    
+
+    # Owner and protocol are cached; invalidate before the purge publishes its clears.
+    mqtt_topic_auth.forget(old_vehicle_id, db_vehicle.vehicle_id)
+    if old_vehicle_id != db_vehicle.vehicle_id:
+        metric_recorder.forget(old_vehicle_id)
+    if "enable_metric_history" in update_data:
+        metric_recorder.set_enabled(db_vehicle.vehicle_id, bool(db_vehicle.enable_metric_history))
+
     # The vehicle_id is immutable after creation (enforced by the UI and API routes),
     # so the broker entry keeps its username. Only this one entry is queued for the
     # sync worker; a full sync would re-derive the PBKDF2 hash for every vehicle.
     protocol_switched = old_protocol != db_vehicle.protocol
     password_changed = 'server_password' in update_data and update_data['server_password'] is not None
 
+    # Captured before the resync revokes the vehicle (see delete_vehicle()).
+    if protocol_switched and db_vehicle.protocol not in ('v3', 'both'):
+        retained_purge.retire(db_vehicle.owner.username if db_vehicle.owner else None,
+                              [db_vehicle.vehicle_id])
     if protocol_switched or password_changed:
         mqtt_sync_worker.mark_vehicle_dirty(db_vehicle.vehicle_id, acl=protocol_switched)
 
     if db_vehicle.vehicle_id != old_vehicle_id:
         websocket_manager.drop_topic_threadsafe(vehicle_topic(old_vehicle_id))
+        retained_purge.retire(db_vehicle.owner.username if db_vehicle.owner else None,
+                              [old_vehicle_id])
 
     return db_vehicle
 
@@ -122,9 +140,17 @@ def delete_vehicle(db: Session, vehicle_db_id: int) -> Optional[models_db.Vehicl
     if db_vehicle:
         vehicle_id_to_remove = db_vehicle.vehicle_id
         protocol_was = db_vehicle.protocol
+        owner_username = db_vehicle.owner.username if db_vehicle.owner else None
         
         db.delete(db_vehicle)
         db.commit()
+        mqtt_topic_auth.forget(vehicle_id_to_remove)
+        # Held values must not become the history of the next vehicle with this id.
+        metric_recorder.forget(vehicle_id_to_remove)
+
+        # FlashMQ hides a revoked publisher's retained messages without deleting them,
+        # so the prefix is captured before the resync revokes the module.
+        retained_purge.retire(owner_username, [vehicle_id_to_remove])
 
         if protocol_was in ('v3', 'both'):
             # The row is gone, so the worker will simply drop the broker entry.

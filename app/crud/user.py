@@ -9,6 +9,9 @@ from app.models import api as models_api
 from app import security
 from app.config import settings
 from app.services.mqtt_sync_worker import mqtt_sync_worker
+from app.services.mqtt_retained_purge import DISCOVERY_SEGMENT, retained_purge
+from app.utils import mqtt_topic_auth
+from app.services.metric_history.recorder import metric_recorder
 from app.websocket_manager import manager as websocket_manager, vehicle_topic
 
 logger = logging.getLogger(__name__)
@@ -146,6 +149,17 @@ def update_user(db: Session, user_db: models_db.User, user_in: models_api.UserUp
     if password_changed or deactivated or demoted:
         _end_browser_sessions(user_db.id)
 
+    if 'username' in update_data and user_db.username != old_username:
+        logger.info(f"MQTT: Username changed from '{old_username}' to '{user_db.username}'. Queueing ACL regeneration.")
+        # The old name's prefixes are stale; retired before anything below can write the ACL.
+        owned_vehicle_ids = [
+            v.vehicle_id for v in db.query(models_db.Vehicle).filter(models_db.Vehicle.owner_id == user_db.id).all()
+        ]
+        # Drop the cached owner, or the purge's clears pass the owner check as live metrics.
+        mqtt_topic_auth.forget(*owned_vehicle_ids)
+        retained_purge.retire(old_username, owned_vehicle_ids + [DISCOVERY_SEGMENT])
+        mqtt_sync_worker.mark_acl_dirty()
+
     # A changed password revokes the provisioned device keys, exactly as a reset does.
     #
     # reset_user_password() has done this since round 7, but every *other* way to set a
@@ -164,10 +178,6 @@ def update_user(db: Session, user_db: models_db.User, user_in: models_api.UserUp
                 f"Password change for '{user_db.username}': revoked {revoked} device "
                 f"key(s). Paired devices must sign in again."
             )
-
-    if 'username' in update_data and user_db.username != old_username:
-        logger.info(f"MQTT: Username changed from '{old_username}' to '{user_db.username}'. Queueing ACL regeneration.")
-        mqtt_sync_worker.mark_acl_dirty()
 
     # Activation state decides what the broker grants, so it has to reach the broker.
     # Nothing used to queue a resync here: the ACL and password files kept the old
@@ -225,9 +235,15 @@ def delete_user(db: Session, user_id: int) -> Optional[models_db.User]:
                 f"'{db_user.username}'; the events themselves are kept."
             )
 
+        username = db_user.username
         db.delete(db_user)
         db.commit()
 
+        # The cascade bypasses delete_vehicle() and its cache invalidation.
+        mqtt_topic_auth.forget(*owned_vehicle_ids)
+        metric_recorder.forget(*owned_vehicle_ids)
+        # Before the resync is queued, see delete_vehicle().
+        retained_purge.retire(username, owned_vehicle_ids + [DISCOVERY_SEGMENT])
         for vehicle_id in owned_vehicle_ids:
             mqtt_sync_worker.mark_vehicle_dirty(vehicle_id)
         mqtt_sync_worker.mark_acl_dirty()

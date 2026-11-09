@@ -628,7 +628,7 @@
                 "type": "null"
               }
             ],
-            "description": "A GeoJSON LineString object representing the trip track.",
+            "description": "A GeoJSON LineString object representing the trip track. A running trip with a single point has a line of zero length on it; null when there is no track.",
             "title": "Geojson"
           },
           "id": {
@@ -1144,6 +1144,13 @@
       },
       "ValidationError": {
         "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
           "loc": {
             "items": {
               "anyOf": [
@@ -1191,7 +1198,7 @@
     },
     "description": "\nKarto is a trip tracking and analysis service for vehicles monitored via\n[OVMS (Open Vehicle Monitoring System)](https://www.openvehicles.com/).\n\nIt ingests GPS and telemetry data from MQTT, assembles them into discrete trips,\nand exposes them through this REST API.\n\n## Authentication\n\nAll endpoints require authentication via one of:\n- **JWT cookie** \u2013 issued by the OVMS web UI (cookie name `ovms_session`)\n- **API key** \u2013 passed in the `X-API-Key` request header\n\nBoth methods are validated against the OVMS user database.\n\n## Units\n\nUnless noted otherwise, all source data from MQTT is metric:\n- Distances: **km** (plus `_miles` variants)\n- Speeds: **km/h** (plus `_mph` variants)\n- Energy: **kWh**\n- Consumption: **kWh/100 km** (plus `_per_100mi` variants)\n\n## Data model\n\nA **Trip** begins when `v.e.on=1` is received together with a first GPS fix, and ends\nafter a configurable grace period once `v.e.on=0` is received. Trips shorter than\n`KARTO_TRIP_MIN_DISTANCE_KM` are automatically discarded.\n",
     "title": "Karto Trip Service",
-    "version": "1.2.0"
+    "version": "1.2.2"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -1457,7 +1464,7 @@
         ]
       },
       "get": {
-        "description": "Retrieve the full details and GeoJSON track for a single trip,\nensuring the authenticated user has permission.\nAn optional `simplify_tolerance` can be provided to reduce the number of\npoints in the returned GeoJSON track.",
+        "description": "Retrieve the full details and GeoJSON track for a single trip,\nensuring the authenticated user has permission.\nAn optional `simplify_tolerance` can be provided to reduce the number of\npoints in the returned GeoJSON track.\n\nA running trip with a single point so far (the car has not moved yet) has a track\nof zero length on that point, so a client can frame it; a completed trip needs two.",
         "operationId": "get_trip_details_api_karto_v1_trips__trip_id__get",
         "parameters": [
           {
@@ -1785,7 +1792,7 @@
     },
     "/api/karto/v1/vehicles/{vehicle_id}/trips": {
       "delete": {
-        "description": "Deletes all completed trips, their GPS points and map previews for a vehicle.\nThis is an irreversible operation. Allowed for the vehicle's owner, and for an\nactive admin using the main server's internal deletion key for this vehicle: the\nmain server calls this route when it deletes a vehicle or an account, with a\none-minute key of the acting user, who is often an admin. It is the only route\nwhere an admin may act on another user's trips \u2014 none may read them.\n\nA trip still in progress is kept, as a single one cannot be deleted (409): the\ntracker would start a new trip with the next point, and the deleted ride would\ncome back as its second half. It is listed once it has ended and can be deleted\nthen. `include_in_progress=true` deletes it as well \u2014 for deleting the vehicle.",
+        "description": "Deletes all completed trips, their GPS points and map previews for a vehicle.\nThis is an irreversible operation. Allowed for the vehicle's owner, and for an\nactive admin using the main server's internal deletion key for this vehicle: the\nmain server calls this route when it deletes a vehicle or an account, with a\none-minute key of the acting user, who is often an admin. It is the only route\nwhere an admin may act on another user's trips \u2014 none may read them.\n\nA trip still in progress is kept, as a single one cannot be deleted (409): the\ntracker would start a new trip with the next point, and the deleted ride would\ncome back as its second half. It is listed once it has ended and can be deleted\nthen. `include_in_progress=true` deletes it as well \u2014 for deleting the vehicle \u2014\nand resets the tracker's memory of the vehicle in the same step.",
         "operationId": "delete_all_trips_for_vehicle_api_karto_v1_vehicles__vehicle_id__trips_delete",
         "parameters": [
           {
@@ -1836,7 +1843,7 @@
         ]
       },
       "get": {
-        "description": "Retrieve a paginated list of completed trips for a specific vehicle.\n\nEach trip summary includes:\n- `distance_km` / `distance_miles` \u2014 total trip distance\n- `average_speed_kph` / `average_speed_mph` \u2014 average moving speed\n- `soc_used` \u2014 battery State-of-Charge consumed (percentage points)\n- `energy_used_kwh` \u2014 energy consumed in kWh (from MQTT or derived from SoC + capacity)\n- `consumption_kwh_per_100km` / `consumption_kwh_per_100mi` \u2014 average energy efficiency\n- `start_soc` / `end_soc` \u2014 battery level at trip boundaries",
+        "description": "Retrieve a paginated list of completed trips for a specific vehicle.\n\nEach trip summary includes:\n- `distance_km` / `distance_miles` \u2014 total trip distance\n- `average_speed_kph` / `average_speed_mph` \u2014 average moving speed\n- `soc_used` \u2014 battery State-of-Charge consumed (percentage points)\n- `energy_used_kwh` \u2014 energy consumed in kWh: the vehicle's energy counter, else estimated from SoC and battery energy; null when neither is known\n- `consumption_kwh_per_100km` / `consumption_kwh_per_100mi` \u2014 average energy efficiency\n- `start_soc` / `end_soc` \u2014 battery level at trip boundaries",
         "operationId": "get_trips_for_vehicle_api_karto_v1_vehicles__vehicle_id__trips_get",
         "parameters": [
           {

@@ -75,6 +75,7 @@ class Vehicle(Base):
 
     enable_trip_tracking = Column(Boolean, default=False, nullable=False)
     enable_charge_logging = Column(Boolean, default=False, nullable=False)
+    enable_metric_history = Column(Boolean, default=False, nullable=False, server_default='0')
     badge_count = Column(Integer, default=0, nullable=False)
 
 

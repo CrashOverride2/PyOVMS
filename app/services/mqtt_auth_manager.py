@@ -13,6 +13,7 @@ from app.config import settings
 from app.models import db as models_db
 from app.utils.crypto import decrypt_data
 from app.utils.vehicle_access import support_active
+from app.services.mqtt_retained_purge import acl_write_prefixes, retained_purge
 
 logger = logging.getLogger(__name__)
 
@@ -25,17 +26,21 @@ class MosquittoAuthManager:
         # PBKDF2 iterations: OWASP recommends 100,000+ for PBKDF2-SHA512
         # Changed from 101 (legacy Mosquitto default) for security
         self.pbkdf2_iterations = 100000
-        # Every mutation below is a read-modify-write of a shared file. Without this
+        # Every mutation below is a read-modify-write of a shared file. Without a
         # lock two concurrent writers can each read the old content and the second
-        # write silently drops the first one's entry. Re-entrant because
-        # sync_all_from_db() calls regenerate_acl_file() while holding it.
-        self._file_lock = threading.RLock()
+        # write silently drops the first one's entry. One lock per file, never held
+        # together: the ACL lock covers the retained purge's capture (up to ~30 s).
+        self._passwd_lock = threading.Lock()
+        self._acl_lock = threading.Lock()
 
     def is_enabled(self) -> bool:
         return self.passwd_path is not None and self.acl_path is not None
 
+    # Mosquitto 2.0 accepts only a 12-byte salt in `$7$` lines, 2.1 accepts 12 or 64.
+    MOSQUITTO_SALT_BYTES = 12
+
     def _hash_mosquitto_password(self, password: str) -> str:
-        salt = os.urandom(16)
+        salt = os.urandom(self.MOSQUITTO_SALT_BYTES)
         derived_key = hashlib.pbkdf2_hmac(
             'sha512', password.encode('utf-8'), salt, self.pbkdf2_iterations, dklen=64
         )
@@ -63,9 +68,9 @@ class MosquittoAuthManager:
             return False
 
     def _upsert_passwd_entry(self, username: str, hashed_password: str) -> bool:
-        """Replaces (or appends) a single line of the password file under the file lock."""
+        """Replaces (or appends) a single line of the password file under its lock."""
         new_entry = f"{username}:{hashed_password}"
-        with self._file_lock:
+        with self._passwd_lock:
             lines = []
             if self.passwd_path.exists():
                 with open(self.passwd_path, 'r', encoding='utf-8') as f:
@@ -78,7 +83,7 @@ class MosquittoAuthManager:
             return self._atomic_write(self.passwd_path, sorted(set(updated_lines)))
 
     def _remove_passwd_entry(self, username: str) -> bool:
-        with self._file_lock:
+        with self._passwd_lock:
             if not self.passwd_path.exists():
                 return True
             with open(self.passwd_path, 'r', encoding='utf-8') as f:
@@ -137,6 +142,12 @@ class MosquittoAuthManager:
                 "topic write ovms/+/+/client/+/command/#",
                 "topic read ovms/+/+/client/+/response/#",
                 "topic read $SYS/broker/state", ""
+            ])
+        # Retained purge: must delete under any vehicle's prefix.
+        if settings.MQTT_BACKEND_RETAIN_PURGE_USER and settings.MQTT_BACKEND_RETAIN_PURGE_PASS:
+            acl_lines.extend([
+                f"user {settings.MQTT_BACKEND_RETAIN_PURGE_USER}",
+                "topic readwrite ovms/#", ""
             ])
         
         # Karto service user
@@ -210,8 +221,21 @@ class MosquittoAuthManager:
                 acl_lines.append(f"topic write {discovery_base}/discovery/client/#")
             acl_lines.append("")
 
-        with self._file_lock:
+        with self._acl_lock:
+            # Before the write: once the ACL drops a prefix, FlashMQ hides its retained data.
+            dropped = acl_write_prefixes(self._read_acl_lines()) - acl_write_prefixes(acl_lines)
+            retained_purge.capture_retiring(dropped)
             return self._atomic_write(self.acl_path, acl_lines)
+
+    def _read_acl_lines(self) -> List[str]:
+        try:
+            with open(self.acl_path, 'r', encoding='utf-8') as f:
+                return f.read().splitlines()
+        except FileNotFoundError:
+            return []
+        except OSError as e:
+            logger.warning(f"MQTT: Could not read the current ACL file {self.acl_path}: {e}")
+            return []
 
     def sync_all_from_db(self, db: Session) -> bool:
         if not self.is_enabled() or not self.passwd_path:
@@ -226,6 +250,7 @@ class MosquittoAuthManager:
             settings.MQTT_BACKEND_METRICS_SUB_USER: settings.MQTT_BACKEND_METRICS_SUB_PASS,
             settings.MQTT_BACKEND_NOTIFY_SUB_USER: settings.MQTT_BACKEND_NOTIFY_SUB_PASS,
             settings.MQTT_BACKEND_INTERACTIVE_USER: settings.MQTT_BACKEND_INTERACTIVE_PASS,
+            settings.MQTT_BACKEND_RETAIN_PURGE_USER: settings.MQTT_BACKEND_RETAIN_PURGE_PASS,
             settings.KARTO_MQTT_USER: settings.KARTO_MQTT_PASSWORD,
         }
         for user, password in backend_creds.items():
@@ -243,7 +268,7 @@ class MosquittoAuthManager:
             (models_db.ApiKey.expires_at == None) | (models_db.ApiKey.expires_at > now_utc)
         ).all()
         
-        with self._file_lock:
+        with self._passwd_lock:
             current_passwd_entries: Dict[str, str] = {}
             if self.passwd_path.exists():
                 with open(self.passwd_path, 'r', encoding='utf-8') as f:
@@ -258,7 +283,7 @@ class MosquittoAuthManager:
             final_lines = [f"{user}:{hpass}" for user, hpass in all_mqtt_users.items()]
             ok = self._atomic_write(self.passwd_path, sorted(final_lines))
 
-            ok = self.regenerate_acl_file(db) and ok
+        ok = self.regenerate_acl_file(db) and ok
 
         logger.info("MQTT: Full password file and ACL sync completed.")
         return ok

@@ -9,7 +9,7 @@ from app.models.protocol import (
     StatusMessageData, LocationMessageData, EnvironmentMessageData, CommandResponseMessageData, AppCommandMessageData, PushSubscriptionData, HistoricalDataMessage,
     HistoricalDataMessageH, ProtocolDataBase
 )
-from typing import Callable, Awaitable, Any, Dict
+from typing import Callable, Awaitable, Any, Dict, Optional
 import logging
 from app.utils.crypto import decrypt_data
 from app.utils.data_record_blocklist import get_record_blocklist
@@ -142,6 +142,36 @@ def _process_v2_charge_logging(
                 timestamp
             )
 
+def _v2_units(vehicle: Any) -> Optional[str]:
+    """The distance unit ('K' or 'M') of the vehicle's last stored `S` frame."""
+    status = vehicle.latest_status_msg or ""
+    parts = status.split(",")
+    return parts[2] if len(parts) > 2 else None
+
+
+def _record_v2_metric_history(vehicle: Any, msg_code: str, msg_data: ProtocolDataBase) -> None:
+    """Hands an `S`/`D` frame to the metric history. Memory only."""
+    from app.services.metric_history import definitions
+    from app.services.metric_history.recorder import metric_recorder
+
+    try:
+        timestamp = datetime.datetime.now(datetime.timezone.utc)
+        if msg_code == 'S' and isinstance(msg_data, StatusMessageData):
+            values = definitions.v2_status_values(msg_data)
+        elif msg_code == 'D' and isinstance(msg_data, EnvironmentMessageData):
+            for metric, flag in definitions.v2_activity(msg_data).items():
+                if flag is not None:
+                    metric_recorder.process(vehicle.vehicle_id, metric, "yes" if flag else "no",
+                                            timestamp, source="v2", protocol=vehicle.protocol)
+            values = definitions.v2_environment_values(msg_data, _v2_units(vehicle))
+        else:
+            return
+        metric_recorder.process_values(vehicle.vehicle_id, values, timestamp,
+                                       source="v2", protocol=vehicle.protocol)
+    except Exception as e:
+        logger.error(f"TCP Car {vehicle.vehicle_id}: metric history failed: {e}", exc_info=True)
+
+
 async def _handle_car_data_message(conn: ClientConnection, msg_code: str, msg_data: ProtocolDataBase, db: Session):
     logger.debug(f"TCP Car {conn.vehicle_id} sent {msg_code}: {msg_data.raw_payload[:60]}...")
 
@@ -151,6 +181,8 @@ async def _handle_car_data_message(conn: ClientConnection, msg_code: str, msg_da
         # Process charge logging for V2 messages (if enabled and V3 is not active)
         if msg_code in ['S', 'D', 'L']:
             _process_v2_charge_logging(db, updated_vehicle_obj, msg_code, msg_data)
+        if msg_code in ('S', 'D'):
+            _record_v2_metric_history(updated_vehicle_obj, msg_code, msg_data)
 
         await manager.forward_to_apps(conn.vehicle_id, msg_code, msg_data.raw_payload, conn)
 

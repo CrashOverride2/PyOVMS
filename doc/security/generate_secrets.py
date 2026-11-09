@@ -165,6 +165,7 @@ def generate_env_content() -> str:
         ('MQTT_BACKEND_METRICS_SUB_PASS', generate_mqtt_password()),
         ('MQTT_BACKEND_NOTIFY_SUB_PASS', generate_mqtt_password()),
         ('MQTT_BACKEND_INTERACTIVE_PASS', generate_mqtt_password()),
+        ('MQTT_BACKEND_RETAIN_PURGE_PASS', generate_mqtt_password()),
         ('KARTO_MQTT_PASSWORD', generate_mqtt_password()),
     ):
         content = _set_env_value(content, key, value)

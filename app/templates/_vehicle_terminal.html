@@ -1,5 +1,11 @@
 <div class="bg-input-bg p-5 rounded-md border border-neon-blue/70 shadow-lg">
-    <h2 class="text-xl font-semibold text-neon-blue mb-4">{{ _('Command Terminal') }}</h2>
+    <div class="flex items-center justify-between gap-4 mb-4">
+        <h2 class="text-xl font-semibold text-neon-blue">{{ _('Command Terminal') }}</h2>
+        {# ↑/↓ recall is kept in this browser (localStorage); this is the way to forget it. #}
+        <button type="button" x-show="terminalUi.hasHistory" @click="clearCommandHistory"
+            title="{{ _('Forget the commands kept in this browser for ↑/↓') }}"
+            class="text-xs text-text-secondary hover:text-red-400 transition-colors">{{ _('Clear command history') }}</button>
+    </div>
 
     {% if vehicle.protocol == 'both' and is_mqtt_configured %}
     <div class="mb-3 text-sm">
@@ -80,18 +86,23 @@
             <p x-show="favoritesUi.hasError" class="w-full text-xs text-red-400" x-text="favoritesUi.error"></p>
         </form>
     </div>
-    {# The chip sends immediately; the × is its own click target (@click.stop). #}
+    {# The chip sends immediately; in edit mode it does not, and only there the × deletes. #}
     <div x-show="favoritesUi.hasFavorites" class="flex flex-wrap items-center gap-2 mt-2">
         <template x-for="fav in commandFavorites" :key="fav.id">
             <span class="inline-flex items-stretch rounded border border-neon-blue/40 bg-gray-800/60 font-mono text-xs overflow-hidden">
                 <button type="button" @click="sendFavorite" :data-favorite-id="fav.id" :title="fav.command"
-                    :disabled="favoritesUi.sendDisabled"
-                    class="px-2 py-1 text-neon-blue hover:bg-neon-blue/20 disabled:opacity-40 disabled:cursor-not-allowed max-w-[12rem] truncate transition-colors"
+                    :disabled="favoritesUi.sendDisabled" :class="favoritesUi.chipSendClass"
+                    class="px-2 py-1 max-w-[12rem] truncate transition-colors"
                     x-text="fav.label"></button>
-                <button type="button" @click.stop="deleteFavorite" :data-favorite-id="fav.id"
+                <button type="button" x-show="favoritesUi.editMode" @click.stop="deleteFavorite" :data-favorite-id="fav.id"
                     title="{{ _('Remove favorite') }}" aria-label="{{ _('Remove favorite') }}"
-                    class="px-1.5 border-l border-neon-blue/40 text-text-secondary hover:text-red-400 hover:bg-red-500/10 transition-colors">&times;</button>
+                    class="px-2 border-l border-red-500/40 text-red-400 bg-red-500/10 hover:bg-red-500/30 hover:text-red-300 transition-colors">&times;</button>
             </span>
         </template>
+        <button type="button" x-show="favoritesUi.showEditToggle" @click="toggleFavoritesEditMode"
+            class="ml-auto px-2 py-1 text-xs rounded border border-border-color text-text-secondary hover:text-text-primary hover:border-gray-500 transition-colors">
+            <span x-show="favoritesUi.editMode">{{ _('Done') }}</span>
+            <span x-show="favoritesUi.showEditLabel">{{ _('Edit favorites') }}</span>
+        </button>
     </div>
 </div>

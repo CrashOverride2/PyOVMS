@@ -48,6 +48,8 @@ class MqttSyncWorker:
         self._pending: Set[Job] = set()
         self._attempts: Dict[Job, int] = {}
         self._retry_at: Dict[Job, float] = {}
+        # Claimed and being applied: no longer in `_pending`, not yet on the broker.
+        self._running: Set[Job] = set()
 
     def mark_vehicle_dirty(self, vehicle_id: str, acl: bool = True) -> None:
         """Queues a vehicle's broker credentials for (re)synchronisation.
@@ -71,11 +73,15 @@ class MqttSyncWorker:
             self._pending.add(("acl", ""))
 
     def has_pending_work(self) -> bool:
+        """Jobs running or due; one waiting out its backoff does not count."""
+        now = time.monotonic()
         with self._lock:
-            return bool(self._pending)
+            return bool(self._running) or any(
+                self._retry_at.get(job, 0.0) <= now for job in self._pending)
 
     def _claim(self) -> Set[Job]:
-        """Takes the pending jobs whose per-job backoff has elapsed."""
+        """Takes the pending jobs whose backoff has elapsed and marks them running
+        under the same lock. The caller unmarks them."""
         now = time.monotonic()
         with self._lock:
             if not self._pending:
@@ -84,6 +90,7 @@ class MqttSyncWorker:
             self._pending -= claimed
             for job in claimed:
                 self._retry_at.pop(job, None)
+            self._running |= claimed
             return claimed
 
     def _requeue(self, failed: Set[Job]) -> None:
@@ -137,6 +144,7 @@ class MqttSyncWorker:
     def _apply(self, jobs: Set[Job]) -> Set[Job]:
         """Runs the queued jobs in a worker thread. Returns the failed ones."""
         failed: Set[Job] = set()
+        # The retained purge's capture runs inside regenerate_acl_file(), before the file is written.
         db = SessionLocal()
         try:
             for job in sorted(jobs):
@@ -194,9 +202,13 @@ class MqttSyncWorker:
         jobs = self._claim()
         if not jobs:
             return
-        failed = await run_in_threadpool(self._apply, jobs)
-        if failed:
-            self._requeue(failed)
+        try:
+            failed = await run_in_threadpool(self._apply, jobs)
+            if failed:
+                self._requeue(failed)
+        finally:
+            with self._lock:
+                self._running -= jobs
 
     async def flush(self) -> None:
         """Processes everything still queued — used on shutdown."""

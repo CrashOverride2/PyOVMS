@@ -124,6 +124,7 @@ def _check_critical_secrets():
             "MQTT_BACKEND_METRICS_SUB_PASS": settings.MQTT_BACKEND_METRICS_SUB_PASS or "",
             "MQTT_BACKEND_NOTIFY_SUB_PASS": settings.MQTT_BACKEND_NOTIFY_SUB_PASS or "",
             "MQTT_BACKEND_INTERACTIVE_PASS": settings.MQTT_BACKEND_INTERACTIVE_PASS or "",
+            "MQTT_BACKEND_RETAIN_PURGE_PASS": settings.MQTT_BACKEND_RETAIN_PURGE_PASS or "",
         }
         weak_mqtt = [
             name for name, value in mqtt_checks.items()

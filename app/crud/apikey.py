@@ -8,6 +8,7 @@ from typing import Optional, List, Tuple
 
 from app.models import db as models_db
 from app.services.mqtt_auth_manager import mqtt_manager
+from app.services.mqtt_sync_worker import mqtt_sync_worker
 from app.config import settings
 import logging
 
@@ -141,7 +142,8 @@ def create_api_key(
 
     if mqtt_manager.is_enabled():
         mqtt_manager.add_api_key_user(db_api_key.key_prefix, plain_key)
-        mqtt_manager.regenerate_acl_file(db)
+        # Only the credential worker writes the ACL (retained purge capture).
+        mqtt_sync_worker.mark_acl_dirty()
 
     return db_api_key, plain_key
 
@@ -228,7 +230,7 @@ def delete_api_key_by_id_and_user(db: Session, api_key_id: int, user_id: int) ->
 
         if mqtt_manager.is_enabled():
             mqtt_manager.remove_api_key_user(key_prefix_to_remove)
-            mqtt_manager.regenerate_acl_file(db)
+            mqtt_sync_worker.mark_acl_dirty()
         return api_key_db
     return None
 
@@ -248,7 +250,7 @@ def delete_api_keys_by_name_for_user(db: Session, user_id: int, name: str) -> in
         logger.info(f"MQTT: Removing {len(key_prefixes_to_remove)} internal API key users by name '{name}': {key_prefixes_to_remove}")
         for prefix in key_prefixes_to_remove:
             mqtt_manager.remove_api_key_user(prefix)
-        mqtt_manager.regenerate_acl_file(db)
+        mqtt_sync_worker.mark_acl_dirty()
 
     return num_deleted
 
@@ -286,7 +288,7 @@ def revoke_device_keys_for_user(db: Session, user_id: int) -> int:
         logger.info(f"MQTT: Revoking {len(key_prefixes)} device key(s) for user {user_id}: {key_prefixes}")
         for prefix in key_prefixes:
             mqtt_manager.remove_api_key_user(prefix)
-        mqtt_manager.regenerate_acl_file(db)
+        mqtt_sync_worker.mark_acl_dirty()
 
     return len(device_keys)
 
@@ -325,6 +327,6 @@ def deactivate_and_remove_expired_api_keys_from_mqtt(db: Session) -> int:
         logger.info(f"MQTT: Deactivating and removing {len(key_prefixes_to_remove)} expired API key users: {key_prefixes_to_remove}")
         for prefix in key_prefixes_to_remove:
             mqtt_manager.remove_api_key_user(prefix)
-        mqtt_manager.regenerate_acl_file(db)
+        mqtt_sync_worker.mark_acl_dirty()
 
     return len(expired_keys)

@@ -549,6 +549,12 @@
                                         <input id="enable_charge_logging" name="enable_charge_logging" type="checkbox" value="true" class="h-4 w-4 text-neon-blue border-gray-500 rounded focus:ring-neon-blue">
                                         <span class="text-sm text-text-primary">{{ _('Enable Charge Logging') }}</span>
                                     </label>
+                                    {% if settings.METRIC_HISTORY_ENABLED %}
+                                    <label class="flex items-center gap-2 cursor-pointer">
+                                        <input id="enable_metric_history" name="enable_metric_history" type="checkbox" value="true" class="h-4 w-4 text-neon-blue border-gray-500 rounded focus:ring-neon-blue">
+                                        <span class="text-sm text-text-primary">{{ _('Record Metric History') }}</span>
+                                    </label>
+                                    {% endif %}
                                 </div>
                             </div>
 

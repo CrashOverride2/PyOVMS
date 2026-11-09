@@ -5,6 +5,8 @@ module.exports = {
     // Our own scripts that hand class names to Alpine (vehicle_live_view.js: the
     // bar gradients, the pill colours). Vendored libraries are excluded on purpose.
     "./app/static/js/vehicle_live_view.js",
+    // The History tab hands its chip colours to Alpine the same way.
+    "./app/static/js/metric_history.js",
   ],
   darkMode: 'class',
   theme: {

@@ -173,6 +173,10 @@ class MqttNotificationSubscriber:
             if len(parts) < 5 or parts[3] != 'notify':
                 return
 
+            # A retained notification is a replay; an empty payload is a deletion.
+            if msg.retain or not msg.payload:
+                return
+
             topic_username = parts[1]
             vehicle_id = parts[2]
             notification_type = parts[4]
