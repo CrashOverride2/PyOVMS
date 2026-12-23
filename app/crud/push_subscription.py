@@ -75,19 +75,17 @@ def upsert_subscription(db: Session, vehicle_id_fk: int, device_id: str, push_ty
 
 
 def get_subscriptions_for_vehicle(
-    db: Session, vehicle_id_fk: int, limit: int | None = None
+    db: Session, vehicle_id_fk: int, limit: int | None = None, confirmed_only: bool = False
 ) -> list[PushSubscription]:
-    """Subscriptions for a vehicle, most recently registered first.
-
-    The ordering is part of the contract: the dispatcher delivers to the newest N and
-    drops the rest, and doing that in SQL is what keeps a vehicle that accumulated
-    device registrations from loading all of them on every notification.
-    """
+    """Subscriptions for a vehicle, most recently registered first (the dispatcher delivers
+    to the newest N). `confirmed_only` leaves out addresses nobody agreed to yet."""
     query = (
         db.query(PushSubscription)
         .filter(PushSubscription.vehicle_id_fk == vehicle_id_fk)
         .order_by(PushSubscription.created_at.desc(), PushSubscription.id.desc())
     )
+    if confirmed_only:
+        query = query.filter(PushSubscription.confirmed.is_(True))
     if limit is not None:
         query = query.limit(limit)
     return query.all()
@@ -150,14 +148,28 @@ def add_manual_ntfy(
     return sub
 
 
-def add_manual_email(db: Session, vehicle_id_fk: int, email_address: str) -> PushSubscription:
-    """Upsert a manually configured e-mail recipient (keyed by address)."""
-    device_id = email_address[:255]
-    existing = db.query(PushSubscription).filter(
+def find_email_target(db: Session, vehicle_id_fk: int, email_address: str) -> PushSubscription | None:
+    return db.query(PushSubscription).filter(
         PushSubscription.vehicle_id_fk == vehicle_id_fk,
-        PushSubscription.device_id == device_id,
+        PushSubscription.device_id == email_address[:255],
         PushSubscription.push_type == 'email',
     ).first()
+
+
+def get_email_target(db: Session, subscription_id: int, email_address: str) -> PushSubscription | None:
+    """The row a confirmation link names, while it is still about that address."""
+    return db.query(PushSubscription).filter(
+        PushSubscription.id == subscription_id,
+        PushSubscription.push_type == 'email',
+        PushSubscription.endpoint == email_address,
+    ).first()
+
+
+def add_manual_email(db: Session, vehicle_id_fk: int, email_address: str) -> PushSubscription:
+    """Upsert a manually configured e-mail recipient (keyed by address). A new one is
+    unconfirmed; the routes use `email_target_confirmation.add_target()`."""
+    device_id = email_address[:255]
+    existing = find_email_target(db, vehicle_id_fk, email_address)
     if existing:
         existing.endpoint = email_address
         existing.updated_at = datetime.datetime.now(datetime.timezone.utc)
@@ -168,6 +180,7 @@ def add_manual_email(db: Session, vehicle_id_fk: int, email_address: str) -> Pus
         device_id=device_id,
         push_type='email',
         endpoint=email_address,
+        confirmed=False,
     )
     db.add(sub)
     db.flush()
@@ -175,11 +188,17 @@ def add_manual_email(db: Session, vehicle_id_fk: int, email_address: str) -> Pus
     return sub
 
 
-def delete_subscription(db: Session, subscription_id: int, vehicle_id_fk: int) -> bool:
-    """Delete a push subscription by ID, scoped to a vehicle. Returns True if deleted."""
-    deleted = db.query(PushSubscription).filter(
+def delete_subscription(
+    db: Session, subscription_id: int, vehicle_id_fk: int, endpoint: str | None = None
+) -> bool:
+    """Delete a push subscription by ID, scoped to a vehicle. Returns True if deleted.
+    With `endpoint`, only while the row still points there: re-registering updates it in place."""
+    query = db.query(PushSubscription).filter(
         PushSubscription.id == subscription_id,
         PushSubscription.vehicle_id_fk == vehicle_id_fk,
-    ).delete(synchronize_session=False)
+    )
+    if endpoint is not None:
+        query = query.filter(PushSubscription.endpoint == endpoint)
+    deleted = query.delete(synchronize_session=False)
     db.commit()
     return deleted > 0

@@ -1198,7 +1198,7 @@
     },
     "description": "\nKarto is a trip tracking and analysis service for vehicles monitored via\n[OVMS (Open Vehicle Monitoring System)](https://www.openvehicles.com/).\n\nIt ingests GPS and telemetry data from MQTT, assembles them into discrete trips,\nand exposes them through this REST API.\n\n## Authentication\n\nAll endpoints require authentication via one of:\n- **JWT cookie** \u2013 issued by the OVMS web UI (cookie name `ovms_session`)\n- **API key** \u2013 passed in the `X-API-Key` request header\n\nBoth methods are validated against the OVMS user database.\n\n## Units\n\nUnless noted otherwise, all source data from MQTT is metric:\n- Distances: **km** (plus `_miles` variants)\n- Speeds: **km/h** (plus `_mph` variants)\n- Energy: **kWh**\n- Consumption: **kWh/100 km** (plus `_per_100mi` variants)\n\n## Data model\n\nA **Trip** begins when `v.e.on=1` is received together with a first GPS fix, and ends\nafter a configurable grace period once `v.e.on=0` is received. Trips shorter than\n`KARTO_TRIP_MIN_DISTANCE_KM` are automatically discarded.\n",
     "title": "Karto Trip Service",
-    "version": "1.2.2"
+    "version": "1.2.3"
   },
   "openapi": "3.1.0",
   "paths": {

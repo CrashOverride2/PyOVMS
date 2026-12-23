@@ -24,6 +24,7 @@ from app.utils.timestamps import as_utc
 from app.metrics_manager import metrics_manager
 import datetime
 from app import crud
+from app.models import db as models_db
 from app.services.charge_logger.charge_manager import charge_manager
 from app.services.event_logger.event_manager import event_manager
 from app.services.metric_history import query as metric_history_query
@@ -35,6 +36,7 @@ from app import notifications
 from app.services.vehicle_service import karto_deletion_actor, trigger_karto_vehicle_deletion
 from app.services.mqtt_sync_worker import mqtt_sync_worker
 from app.services.mqtt_retained_purge import retained_purge
+from app.services.login_rejections import login_rejection_watch
 from app.services import support_mode
 
 module_logger = logging.getLogger(__name__)
@@ -75,6 +77,8 @@ def _build_live_payloads(db, vehicle_ids: list[str]) -> dict[str, tuple[dict, by
             module_logger.error(f"Broadcaster could not build the live payload of {vehicle_id}: {e}", exc_info=True)
             continue
         out[vehicle_id] = (payload, digest)
+    # End the transaction: this session lives as long as the process.
+    db.rollback()
     return out
 
 
@@ -216,6 +220,29 @@ def purge_expired_registrations(db) -> int:
     return removed
 
 
+# Rows per statement and commit.
+SECURITY_EVENT_PURGE_BATCH = 5000
+
+
+def purge_old_security_events(db) -> int:
+    """Delete audit events past SECURITY_EVENTS_RETENTION_DAYS, oldest first; 0 keeps all."""
+    days = settings.SECURITY_EVENTS_RETENTION_DAYS
+    if days <= 0:
+        return 0
+    event = models_db.SecurityEvent
+    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+    removed = 0
+    while True:
+        # The time of the batch's last row; None when fewer than a batch are left.
+        boundary = db.query(event.created_at).filter(event.created_at < cutoff).order_by(
+            event.created_at).offset(SECURITY_EVENT_PURGE_BATCH - 1).limit(1).scalar()
+        due = event.created_at < cutoff if boundary is None else event.created_at <= boundary
+        removed += db.query(event).filter(due).delete(synchronize_session=False)
+        db.commit()
+        if boundary is None:
+            return removed
+
+
 def _run_housekeeping_pass(db) -> None:
     """
     One hourly pass, synchronous: it runs on the threadpool.
@@ -242,6 +269,8 @@ def _run_housekeeping_pass(db) -> None:
          "Housekeeping: Closed {n} orphaned vehicle event(s) no longer recorded."),
         ("purge expired metric history", lambda: metric_history_query.purge(db),
          "Housekeeping: Deleted {n} expired metric history row(s)."),
+        ("purge old security events", lambda: purge_old_security_events(db),
+         "Housekeeping: Deleted {n} security event(s) past their retention."),
     )
     for label, step, message in steps:
         try:
@@ -329,6 +358,172 @@ async def periodic_support_expiry(shutdown_event: asyncio.Event):
     module_logger.info("Support mode expiry task finished.")
 
 
+def _reset_unfounded_deletion_marks(db, mail_configured: bool) -> None:
+    """Take back deletion marks nobody was warned about: without a mail server, and those
+    of deactivated accounts, which cannot answer the warning."""
+    User, Vehicle = models_db.User, models_db.Vehicle
+    users = db.query(User).filter(User.account_deletion_reminder_sent_at.isnot(None))
+    if mail_configured:
+        users = users.filter(User.is_active == False)
+        reset = 0
+    else:
+        reset = db.query(Vehicle).filter(Vehicle.unused_reminder_sent_at.isnot(None)).update(
+            {Vehicle.unused_reminder_sent_at: None}, synchronize_session=False)
+    reset += users.update({User.account_deletion_reminder_sent_at: None}, synchronize_session=False)
+    db.commit()
+    if reset:
+        module_logger.warning(
+            f"Lifecycle: took back {reset} deletion mark(s) whose owner could not be warned or cannot answer.")
+
+
+def _vehicle_due_for_deletion(db, vehicle_db_id: int):
+    """The vehicle, if by the database's present state it is still to be deleted; else None.
+    A pass can take a while, and the car may come back meanwhile."""
+    db.rollback()
+    vehicle = next((v for v in crud.vehicle.get_vehicles_to_auto_delete(db) if v.id == vehicle_db_id), None)
+    if vehicle is not None and connection_manager.get_car_connection(vehicle.vehicle_id):
+        return None
+    return vehicle
+
+
+def _user_due_for_deletion(db, user_id: int):
+    """As _vehicle_due_for_deletion(), for an account: a login clears its mark."""
+    db.rollback()
+    return next((u for u in crud.user.get_users_to_auto_delete(db) if u.id == user_id), None)
+
+
+async def _run_lifecycle_pass(db) -> None:
+    """Warn about and delete what is no longer used: vehicles, then accounts without any.
+    The mark that starts the seven days is set only once the warning was queued."""
+    links = {
+        "user_management_url": f"{settings.SERVER_BASE_URL.rstrip('/')}/users",
+        "server_base_url": settings.SERVER_BASE_URL,
+    }
+    mail_configured = bool(settings.EMAIL_HOST and settings.EMAIL_SENDER)
+    await run_in_threadpool(_reset_unfounded_deletion_marks, db, mail_configured)
+    if not mail_configured:
+        module_logger.info("Lifecycle: no mail server configured, so nobody can be warned; nothing is deleted.")
+        return
+
+    admin_user = db.query(models_db.User).filter(
+        models_db.User.is_admin == True,
+        models_db.User.is_active == True,
+    ).first()
+
+    # --- Step 1: Send warnings for vehicles inactive 365+ days ---
+    for vehicle in await run_in_threadpool(crud.vehicle.get_vehicles_needing_unused_warning, db):
+        try:
+            owner = vehicle.owner
+            if not owner:
+                continue
+            seen = crud.vehicle._vehicle_last_seen(vehicle)
+            last_seen = as_utc(seen).strftime('%Y-%m-%d %H:%M UTC') if seen else "never"
+            accepted = await asyncio.to_thread(
+                notifications.send_unused_vehicle_warning_email,
+                vehicle.vehicle_id, vehicle.vehicle_name, last_seen,
+                owner.email, owner.full_name or owner.username
+            )
+            if not accepted:
+                module_logger.warning(
+                    f"Lifecycle: the warning for vehicle {vehicle.vehicle_id} could not be sent; trying again tomorrow.")
+                continue
+            vehicle.unused_reminder_sent_at = datetime.datetime.now(datetime.timezone.utc)
+            db.commit()
+            await asyncio.to_thread(notifications.send_lifecycle_admin_notification, "unused_vehicle_warning", {
+                "vehicle_id": vehicle.vehicle_id,
+                "vehicle_name": vehicle.vehicle_name or "",
+                "last_seen": last_seen,
+                "owner_username": owner.username,
+                "owner_email": owner.email,
+                **links,
+            })
+            module_logger.info(f"Lifecycle: Unused warning sent for vehicle {vehicle.vehicle_id} (owner: {owner.username})")
+        except Exception as e:
+            # After a failed statement every further step would raise PendingRollbackError.
+            db.rollback()
+            module_logger.error(f"Lifecycle: Error warning about a vehicle: {e}", exc_info=True)
+
+    # --- Step 2: Auto-delete vehicles warned 7+ days ago still inactive 365+ days ---
+    due_vehicles = [(v.id, v.vehicle_id) for v in await run_in_threadpool(crud.vehicle.get_vehicles_to_auto_delete, db)]
+    for vehicle_db_id, vehicle_id in due_vehicles:
+        try:
+            vehicle = await run_in_threadpool(_vehicle_due_for_deletion, db, vehicle_db_id)
+            if vehicle is None:
+                module_logger.info(f"Lifecycle: vehicle {vehicle_id} is in use again, kept.")
+                continue
+            owner = vehicle.owner
+            vehicle_name = vehicle.vehicle_name
+            owner_email = owner.email if owner else None
+            owner_username = owner.username if owner else "unknown"
+            owner_display = (owner.full_name or owner.username) if owner else "unknown"
+            # As the owner while the account is active, otherwise as the admin. On failure the
+            # vehicle is kept and the next daily run retries.
+            await trigger_karto_vehicle_deletion(
+                db, vehicle_id, karto_deletion_actor(owner, admin_user)
+            )
+            if await run_in_threadpool(_vehicle_due_for_deletion, db, vehicle_db_id) is None:
+                module_logger.info(f"Lifecycle: vehicle {vehicle_id} came back during its deletion, kept.")
+                continue
+            await run_in_threadpool(crud.vehicle.delete_vehicle, db, vehicle_db_id)
+            if owner_email:
+                await asyncio.to_thread(notifications.send_vehicle_auto_deleted_email, vehicle_id, vehicle_name, owner_email, owner_display)
+            await asyncio.to_thread(notifications.send_lifecycle_admin_notification, "vehicle_auto_deleted", {
+                "vehicle_id": vehicle_id,
+                "vehicle_name": vehicle_name or "",
+                "owner_username": owner_username,
+                "owner_email": owner_email or "",
+                **links,
+            })
+            module_logger.info(f"Lifecycle: Auto-deleted inactive vehicle {vehicle_id} (owner: {owner_username})")
+        except Exception as e:
+            db.rollback()
+            module_logger.error(f"Lifecycle: Error auto-deleting vehicle {vehicle_id}: {e}", exc_info=True)
+
+    # --- Step 3: Warn accounts with no vehicles and no login for 30+ days ---
+    for user in await run_in_threadpool(crud.user.get_users_needing_deletion_warning, db):
+        try:
+            accepted = await asyncio.to_thread(
+                notifications.send_account_deletion_warning_email,
+                user.email, user.full_name or user.username
+            )
+            if not accepted:
+                module_logger.warning(
+                    f"Lifecycle: the deletion warning for account {user.username} could not be sent; trying again tomorrow.")
+                continue
+            user.account_deletion_reminder_sent_at = datetime.datetime.now(datetime.timezone.utc)
+            db.commit()
+            await asyncio.to_thread(notifications.send_lifecycle_admin_notification, "account_deletion_warning", {
+                "username": user.username,
+                "email": user.email,
+                **links,
+            })
+            module_logger.info(f"Lifecycle: Account deletion warning sent to {user.username}")
+        except Exception as e:
+            db.rollback()
+            module_logger.error(f"Lifecycle: Error warning an account: {e}", exc_info=True)
+
+    # --- Step 4: Auto-delete accounts warned 7+ days ago still with no vehicles ---
+    due_users = [(u.id, u.username) for u in await run_in_threadpool(crud.user.get_users_to_auto_delete, db)]
+    for user_id, username in due_users:
+        try:
+            # No vehicles and so nothing in Karto.
+            user = await run_in_threadpool(_user_due_for_deletion, db, user_id)
+            if user is None:
+                module_logger.info(f"Lifecycle: account {username} is in use again, kept.")
+                continue
+            email = user.email
+            await run_in_threadpool(crud.user.delete_user, db, user_id)
+            await asyncio.to_thread(notifications.send_lifecycle_admin_notification, "account_auto_deleted", {
+                "username": username,
+                "email": email,
+                **links,
+            })
+            module_logger.info(f"Lifecycle: Auto-deleted inactive account {username}")
+        except Exception as e:
+            db.rollback()
+            module_logger.error(f"Lifecycle: Error auto-deleting account {username}: {e}", exc_info=True)
+
+
 async def periodic_lifecycle_housekeeping(shutdown_event: asyncio.Event):
     """Daily lifecycle management: warn/delete inactive vehicles and abandoned accounts."""
     while not shutdown_event.is_set():
@@ -343,124 +538,7 @@ async def periodic_lifecycle_housekeeping(shutdown_event: asyncio.Event):
         module_logger.info("Running lifecycle housekeeping...")
         db = SessionLocal()
         try:
-            from app.models.db import User as UserModel
-            admin_user = db.query(UserModel).filter(
-                UserModel.is_admin == True,
-                UserModel.is_active == True,
-            ).first()
-
-            # --- Step 1: Send warnings for vehicles inactive 365+ days ---
-            vehicles_to_warn = crud.vehicle.get_vehicles_needing_unused_warning(db)
-            for vehicle in vehicles_to_warn:
-                owner = vehicle.owner
-                if not owner:
-                    continue
-                last_seen = (
-                    as_utc(crud.vehicle._vehicle_last_seen(vehicle)).strftime('%Y-%m-%d %H:%M UTC')
-                    if crud.vehicle._vehicle_last_seen(vehicle) else "never"
-                )
-                try:
-                    await asyncio.to_thread(
-                        notifications.send_unused_vehicle_warning_email,
-                        vehicle.vehicle_id, vehicle.vehicle_name, last_seen,
-                        owner.email, owner.full_name or owner.username
-                    )
-                    await asyncio.to_thread(notifications.send_lifecycle_admin_notification, "unused_vehicle_warning", {
-                        "vehicle_id": vehicle.vehicle_id,
-                        "vehicle_name": vehicle.vehicle_name or "",
-                        "last_seen": last_seen,
-                        "owner_username": owner.username,
-                        "owner_email": owner.email,
-                        "user_management_url": f"{settings.SERVER_BASE_URL.rstrip('/')}/users",
-                        "server_base_url": settings.SERVER_BASE_URL,
-                    })
-                    vehicle.unused_reminder_sent_at = datetime.datetime.now(datetime.timezone.utc)
-                    db.commit()
-                    module_logger.info(f"Lifecycle: Unused warning sent for vehicle {vehicle.vehicle_id} (owner: {owner.username})")
-                except Exception as e:
-                    module_logger.error(f"Lifecycle: Error warning for vehicle {vehicle.vehicle_id}: {e}", exc_info=True)
-
-            # --- Step 2: Auto-delete vehicles warned 7+ days ago still inactive 365+ days ---
-            vehicles_to_delete = crud.vehicle.get_vehicles_to_auto_delete(db)
-            for vehicle in vehicles_to_delete:
-                owner = vehicle.owner
-                vehicle_id = vehicle.vehicle_id
-                vehicle_name = vehicle.vehicle_name
-                owner_email = owner.email if owner else None
-                owner_username = owner.username if owner else "unknown"
-                owner_display = (owner.full_name or owner.username) if owner else "unknown"
-                vehicle_db_id = vehicle.id
-                try:
-                    car_conn = connection_manager.get_car_connection(vehicle_id)
-                    if car_conn:
-                        await car_conn.close()
-                    # As the owner while the account is active, otherwise as the admin. On failure the
-                    # vehicle is kept and the next daily run retries.
-                    await trigger_karto_vehicle_deletion(
-                        db, vehicle_id, karto_deletion_actor(owner, admin_user)
-                    )
-                    crud.vehicle.delete_vehicle(db, vehicle_db_id)
-                    if owner_email:
-                        await asyncio.to_thread(notifications.send_vehicle_auto_deleted_email, vehicle_id, vehicle_name, owner_email, owner_display)
-                    await asyncio.to_thread(notifications.send_lifecycle_admin_notification, "vehicle_auto_deleted", {
-                        "vehicle_id": vehicle_id,
-                        "vehicle_name": vehicle_name or "",
-                        "owner_username": owner_username,
-                        "owner_email": owner_email or "",
-                        "user_management_url": f"{settings.SERVER_BASE_URL.rstrip('/')}/users",
-                        "server_base_url": settings.SERVER_BASE_URL,
-                    })
-                    module_logger.info(f"Lifecycle: Auto-deleted inactive vehicle {vehicle_id} (owner: {owner_username})")
-                except Exception as e:
-                    module_logger.error(f"Lifecycle: Error auto-deleting vehicle {vehicle_id}: {e}", exc_info=True)
-
-            # --- Step 3: Warn accounts with no vehicles and no login for 30+ days ---
-            users_to_warn = crud.user.get_users_needing_deletion_warning(db)
-            for user in users_to_warn:
-                try:
-                    await asyncio.to_thread(
-                        notifications.send_account_deletion_warning_email,
-                        user.email, user.full_name or user.username
-                    )
-                    await asyncio.to_thread(notifications.send_lifecycle_admin_notification, "account_deletion_warning", {
-                        "username": user.username,
-                        "email": user.email,
-                        "user_management_url": f"{settings.SERVER_BASE_URL.rstrip('/')}/users",
-                        "server_base_url": settings.SERVER_BASE_URL,
-                    })
-                    user.account_deletion_reminder_sent_at = datetime.datetime.now(datetime.timezone.utc)
-                    db.commit()
-                    module_logger.info(f"Lifecycle: Account deletion warning sent to {user.username}")
-                except Exception as e:
-                    module_logger.error(f"Lifecycle: Error warning account {user.username}: {e}", exc_info=True)
-
-            # --- Step 4: Auto-delete accounts warned 7+ days ago still with no vehicles ---
-            users_to_delete = crud.user.get_users_to_auto_delete(db)
-            for user in users_to_delete:
-                username = user.username
-                email = user.email
-                user_id = user.id
-                try:
-                    for vehicle in list(user.vehicles):
-                        car_conn = connection_manager.get_car_connection(vehicle.vehicle_id)
-                        if car_conn:
-                            await car_conn.close()
-                        # Same as above: a failure here aborts the account
-                        # deletion and it is retried on the next run.
-                        await trigger_karto_vehicle_deletion(
-                            db, vehicle.vehicle_id, karto_deletion_actor(user, admin_user)
-                        )
-                    crud.user.delete_user(db, user_id)
-                    await asyncio.to_thread(notifications.send_lifecycle_admin_notification, "account_auto_deleted", {
-                        "username": username,
-                        "email": email,
-                        "user_management_url": f"{settings.SERVER_BASE_URL.rstrip('/')}/users",
-                        "server_base_url": settings.SERVER_BASE_URL,
-                    })
-                    module_logger.info(f"Lifecycle: Auto-deleted inactive account {username}")
-                except Exception as e:
-                    module_logger.error(f"Lifecycle: Error auto-deleting account {username}: {e}", exc_info=True)
-
+            await _run_lifecycle_pass(db)
         except Exception as e:
             module_logger.error(f"Lifecycle housekeeping failed: {e}", exc_info=True)
         finally:
@@ -478,6 +556,7 @@ async def start_background_tasks(shutdown_event: asyncio.Event) -> list[asyncio.
         asyncio.create_task(mqtt_sync_worker.run(shutdown_event)),
         asyncio.create_task(retained_purge.run(shutdown_event, mqtt_sync_worker.has_pending_work)),
         asyncio.create_task(periodic_support_expiry(shutdown_event)),
+        asyncio.create_task(login_rejection_watch.run(shutdown_event)),
     ]
     server_tasks = await start_tcp_server_main()
     tasks.extend(server_tasks)
@@ -493,6 +572,7 @@ async def lifespan(app):
     # Before any producer exists: initialize_services() connects the MQTT subscribers,
     # whose dispatches reach the browser only through this loop.
     websocket_manager.bind_loop(asyncio.get_running_loop())
+    connection_manager.bind_loop(asyncio.get_running_loop())
     try:
         await run_migrations()
         await initialize_services()

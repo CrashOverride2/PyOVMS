@@ -43,6 +43,16 @@ def as_utc_iso(value: Optional[datetime.datetime]) -> Optional[str]:
     return utc.isoformat().replace("+00:00", "Z")
 
 
+# About a century. What lies past this is a garbled field, and `timedelta`/`datetime`
+# raise OverflowError on it.
+_MAX_RELATIVE_SECONDS = 100 * 366 * 86400
+
+
+def bounded_seconds(seconds: Optional[int]) -> datetime.timedelta:
+    """A vehicle-supplied number of seconds as a timedelta that cannot overflow."""
+    return datetime.timedelta(seconds=max(-_MAX_RELATIVE_SECONDS, min(_MAX_RELATIVE_SECONDS, seconds or 0)))
+
+
 # The API's datetime type. Use this in a response model, never a bare
 # `datetime.datetime`.
 #

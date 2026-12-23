@@ -438,15 +438,16 @@ async def websocket_logs_endpoint(websocket: WebSocket):
     deadline = getattr(websocket.state, "session_deadline", None)
     logger.info(f"Log viewer WebSocket client '{client_id}' connected")
 
-    log_file_path = settings.LOG_FILE
-    if not log_file_path or not Path(log_file_path).exists():
-        await websocket.send_json({"type": "error", "message": "Log file not found"})
-        await websocket.close()
-        return
-
     last_size = 0
 
     try:
+        # Inside the try: the `finally` below drops the registration.
+        log_file_path = settings.LOG_FILE
+        if not log_file_path or not Path(log_file_path).exists():
+            await websocket.send_json({"type": "error", "message": "Log file not found"})
+            await websocket.close()
+            return
+
         # Send initial log lines (last 200 lines)
         async with aiofiles.open(log_file_path, 'r', encoding='utf-8') as f:
             lines = await f.readlines()

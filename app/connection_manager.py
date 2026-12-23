@@ -14,6 +14,9 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+_SEND_TIMEOUT_SECONDS = 15.0
+
+
 class ClientConnection:
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, addr: Tuple[str, int], is_ssl: bool = False):
         self.reader = reader
@@ -39,6 +42,8 @@ class ClientConnection:
         self.last_tcp_seen_persisted: float = 0.0
 
         self.command_futures: Dict[str, asyncio.Future] = {}
+        # Set by close(): this side is done with the client, whatever is still buffered.
+        self.closed: bool = False
 
         # Last time this connection issued a history command (MP-0 C 30/31/32). Those
         # are the only app commands whose reply size is driven by stored data rather
@@ -56,11 +61,16 @@ class ClientConnection:
 
         try:
             self.writer.write(message.encode('utf-8'))
-            await self.writer.drain()
+            # Bounded: a peer that stopped reading must not hold the sender.
+            await asyncio.wait_for(self.writer.drain(), timeout=_SEND_TIMEOUT_SECONDS)
             self.last_seen = asyncio.get_event_loop().time()
-        except ConnectionResetError:
-            logger.warning(f"TCP OUT [{self.addr_str}] Connection reset while sending raw message.")
+        except asyncio.TimeoutError:
+            logger.warning(f"TCP OUT [{self.addr_str}] Peer of {self.vehicle_id or 'Unknown'} reads nothing for {_SEND_TIMEOUT_SECONDS}s. Dropping it.")
+            self.writer.transport.abort()
             await self.close()
+        except ConnectionError:
+            logger.warning(f"TCP OUT [{self.addr_str}] Connection reset while sending raw message.")
+            await self.close(by_peer=True)
         except Exception as e:
             logger.error(f"TCP OUT [{self.addr_str}] Error sending raw message: {e}", exc_info=True)
             await self.close()
@@ -79,7 +89,10 @@ class ClientConnection:
         encrypted_payload_b64 = rc4_encrypt_b64(self.tx_cipher, payload_to_encrypt)
         await self.send_raw_message(f"{encrypted_payload_b64}\r\n")
 
-    async def close(self):
+    async def close(self, by_peer: bool = False):
+        """`by_peer`: the other side is gone; what it sent before is still read."""
+        if not by_peer:
+            self.closed = True
         if not self.writer.is_closing():
             logger.info(f"TCP Closing client connection for {self.vehicle_id or 'Unknown'} ({self.addr_str})")
             self.writer.close()
@@ -87,7 +100,9 @@ class ClientConnection:
                 await asyncio.wait_for(self.writer.wait_closed(), timeout=5.0)
                 logger.debug(f"TCP Writer closed gracefully for {self.vehicle_id or 'Unknown'} ({self.addr_str})")
             except asyncio.TimeoutError:
-                logger.warning(f"TCP Writer wait_closed() timed out for {self.vehicle_id or 'Unknown'} ({self.addr_str}). Connection likely already dropped by peer.")
+                # The peer of a mobile link is usually just gone.
+                logger.info(f"TCP No close from {self.vehicle_id or 'Unknown'} ({self.addr_str}); connection aborted.")
+                self.writer.transport.abort()
             except Exception as e:
                 logger.warning(f"TCP Exception during writer.wait_closed() for {self.vehicle_id or 'Unknown'} ({self.addr_str}): {e}")
         else:
@@ -105,6 +120,33 @@ class ConnectionManager:
         self.car_connections: Dict[str, ClientConnection] = {}
         self.app_connections: Dict[str, List[ClientConnection]] = {} 
         self._idle_check_task: Optional[asyncio.Task] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def bind_loop(self, loop: Optional[asyncio.AbstractEventLoop]) -> None:
+        """The loop the connections live on, for disconnect_vehicles_threadsafe()."""
+        self._loop = loop
+
+    def disconnect_vehicles_threadsafe(self, vehicle_ids, reason: str) -> None:
+        """Close the car and app connections of these vehicles, from any thread.
+
+        A V2 connection is authenticated once, so whatever invalidates its login has to
+        close it. Called by crud after the commit.
+        """
+        wanted = {v.upper() for v in vehicle_ids if v}
+        loop = self._loop
+        if not wanted or loop is None or loop.is_closed():
+            return
+        coro = self._disconnect_vehicles(wanted, reason)
+        try:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            coro.close()
+
+    async def _disconnect_vehicles(self, vehicle_ids: set, reason: str) -> None:
+        conns = [c for v in vehicle_ids for c in (self.car_connections.get(v), *self.app_connections.get(v, ())) if c]
+        for conn in conns:
+            logger.info(f"TCP Disconnecting {conn.vehicle_id} ({conn.addr_str}): {reason}.")
+        await asyncio.gather(*(c.close() for c in conns), return_exceptions=True)
 
     def start_idle_checker(self):
         if self._idle_check_task is None or self._idle_check_task.done():
@@ -263,6 +305,15 @@ class ConnectionManager:
     def get_app_connections_for_vehicle(self, vehicle_id: str) -> List[ClientConnection]:
         return self.app_connections.get(vehicle_id.upper(), [])
 
+    @staticmethod
+    def _parse_stored(db_vehicle: models_db.Vehicle) -> tuple:
+        """The vehicle's stored messages, parsed; all None when they cannot be."""
+        try:
+            return parse_stored_msgs_for_vehicle_info(db_vehicle)
+        except Exception as e:
+            logger.error(f"Stored messages of {db_vehicle.vehicle_id} could not be parsed: {e}", exc_info=True)
+            return None, None, None, None
+
     def get_all_vehicle_infos(self, db: Session, current_user: Optional[models_db.User] = None) -> List[models_api.VehicleInfo]:
         infos = []
         
@@ -300,7 +351,7 @@ class ConnectionManager:
             elif is_v2_online: connection_type = "V2"
             elif is_v3_online: connection_type = "V3"
             
-            status_parsed, loc_parsed, tpms_parsed, diag_parsed = parse_stored_msgs_for_vehicle_info(db_vehicle_data)
+            status_parsed, loc_parsed, tpms_parsed, diag_parsed = self._parse_stored(db_vehicle_data)
 
             info = models_api.VehicleInfo.from_orm(db_vehicle_data)
             info.owner_username = db_vehicle_data.owner.username if db_vehicle_data.owner else "N/A"
@@ -338,7 +389,7 @@ class ConnectionManager:
         elif is_v3_online:
             connection_type = "V3"
 
-        status_parsed, loc_parsed, tpms_parsed, diag_parsed = parse_stored_msgs_for_vehicle_info(db_vehicle)
+        status_parsed, loc_parsed, tpms_parsed, diag_parsed = self._parse_stored(db_vehicle)
 
         info = models_api.VehicleInfo.from_orm(db_vehicle)
         info.owner_username = db_vehicle.owner.username if db_vehicle.owner else "N/A"

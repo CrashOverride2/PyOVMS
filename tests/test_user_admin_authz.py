@@ -57,6 +57,8 @@ def db():
 
 @pytest.fixture(autouse=True)
 def _clean(db):
+    # A module before this one may leave vehicles; SQLite hands their owner's id out again.
+    db.query(models_db.Vehicle).delete()
     db.query(models_db.ApiKey).delete()
     db.query(models_db.SecurityEvent).delete()
     db.query(models_db.User).delete()

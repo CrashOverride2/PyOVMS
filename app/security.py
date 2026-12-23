@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import logging
+import re
 import secrets
 import threading
 import time
@@ -256,6 +257,10 @@ def _claim_totp_code(secret: str, code: str) -> bool:
 
 
 def verify_totp_code(secret: str, code: str) -> bool:
+    # ASCII digits only: pyotp compares after an NFKC normalisation, so a spent code could
+    # be used again in another spelling.
+    if not re.fullmatch(r"[0-9]{6}", code or ""):
+        return False
     totp = pyotp.TOTP(secret)
     # valid_window=1 accepts the previous 30-second step to tolerate minor clock drift.
     if not totp.verify(code, valid_window=1):

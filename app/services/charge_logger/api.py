@@ -79,7 +79,7 @@ router = APIRouter(
 @router.get("/vehicles/{vehicle_id}/charges", response_model=PaginatedChargeLogSummary)
 def get_charge_logs_for_vehicle(
     vehicle_id: str,
-    page: int = Query(1, ge=1),
+    page: int = Query(1, ge=1, le=1_000_000),
     limit: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: OvmsUser = Depends(get_current_user)
@@ -266,7 +266,7 @@ def export_charge_location_kml(
 @router.get("/vehicles/{vehicle_id}/events", response_model=PaginatedVehicleEventSummary)
 def get_vehicle_events(
     vehicle_id: str,
-    page: int = Query(1, ge=1),
+    page: int = Query(1, ge=1, le=1_000_000),
     limit: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: OvmsUser = Depends(get_current_user)

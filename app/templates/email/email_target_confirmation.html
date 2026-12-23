@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ _('Confirm E-mail Notifications') }}</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; margin: 0; padding: 0; background-color: #f4f4f4; }
+        .container { max-width: 600px; margin: 20px auto; background-color: #ffffff; padding: 30px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); }
+        .header { text-align: center; border-bottom: 2px solid #3498db; padding-bottom: 20px; margin-bottom: 20px; }
+        .header h1 { color: #2c3e50; margin: 0; }
+        .content { color: #555555; line-height: 1.6; }
+        .warning-box { background-color: #fef9e7; border-left: 4px solid #3498db; padding: 15px 20px; margin: 20px 0; border-radius: 4px; }
+        .details-table { width: 100%; border-collapse: collapse; margin: 20px 0; }
+        .details-table td { padding: 8px; border: 1px solid #dddddd; }
+        .details-table td:first-child { font-weight: bold; background-color: #f9f9f9; width: 35%; }
+        .button { display: block; width: fit-content; margin: 30px auto; padding: 15px 25px; background-color: #3498db; color: #ffffff; text-decoration: none; border-radius: 5px; font-weight: bold; }
+        .footer { text-align: center; font-size: 12px; color: #999999; margin-top: 30px; border-top: 1px solid #eeeeee; padding-top: 20px; }
+        a { color: #3498db; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>{{ _('Confirm E-mail Notifications') }}</h1>
+        </div>
+        <div class="content">
+            <p>{{ _('Hello,') }}</p>
+            <p>{{ _('someone wants to send the notifications of the vehicle %(vehicle_id)s to this address, for example alarms and the end of a charge.') % {'vehicle_id': vehicle_id} }}</p>
+            <p>{{ _('If you want to receive them, open this link and confirm:') }}</p>
+            <a href="{{ confirmation_link }}" class="button">{{ _('Confirm Address') }}</a>
+            <p><a href="{{ confirmation_link }}">{{ confirmation_link }}</a></p>
+            <p>{{ _('The link is valid for %(days)s days.') % {'days': valid_days} }}</p>
+            <p>{{ _('If you do not want them, ignore this mail. Nothing will be sent to you.') }}</p>
+        </div>
+        <div class="footer">
+            <p>{{ _('PyOVMS Control Server') }} | <a href="{{ server_base_url }}">{{ server_base_url }}</a></p>
+        </div>
+    </div>
+</body>
+</html>

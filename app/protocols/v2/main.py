@@ -11,6 +11,7 @@ from .handlers import CAR_MESSAGE_HANDLERS, APP_MESSAGE_HANDLERS
 from .crypto import DecryptionError, rc4_decrypt_b64
 import logging
 from app.security_manager import security_manager
+from app.utils.db_errors import is_db_unavailable, log_db_unavailable
 
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,7 @@ async def handle_incoming_message(conn: ClientConnection, raw_message_line: str)
         if settings.DEBUG_TCP_PACKETS:
             logger.debug(f"TCP IN (CLEAR) [{conn.addr_str} <- {conn.vehicle_id}]: {repr(decrypted_message)}")
         
-        if decrypted_message.startswith("MP-0 "):
+        if decrypted_message.startswith("MP-0 ") and len(decrypted_message) > 5:
             content = decrypted_message[5:]
             await _process_authenticated_mp0_message(conn, content[0], content[1:])
         else:
@@ -48,6 +49,10 @@ async def handle_incoming_message(conn: ClientConnection, raw_message_line: str)
         logger.warning(f"TCP [{conn.vehicle_id}] Undecryptable message, closing connection: {e}")
         await conn.close()
     except Exception as e:
+        if is_db_unavailable(e):
+            # The frame is lost, the connection is not.
+            log_db_unavailable(logger, "V2 message", e)
+            return
         logger.error(f"TCP [{conn.vehicle_id}] Error processing message: {e}", exc_info=True)
         await conn.close()
 

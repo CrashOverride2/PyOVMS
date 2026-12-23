@@ -232,7 +232,7 @@ def test_security_event_fires_once_not_every_cycle():
 
 
 def test_dispatch_is_offloaded_from_the_mqtt_callback():
-    source = _code_only(MqttNotificationSubscriber._on_message)
+    source = _code_only(MqttNotificationSubscriber._handle_message)
 
     assert "_dispatch_pool.submit" in source
     assert "notifications.dispatch_notification_to_vehicle(" not in source, (
@@ -264,7 +264,7 @@ def test_history_records_do_not_run_on_the_mqtt_network_thread():
     several queries and a commit — per record — and the push notification arriving
     behind a reconnecting module's buffer flush waited for all of them.
     """
-    source = _code_only(MqttNotificationSubscriber._on_message)
+    source = _code_only(MqttNotificationSubscriber._handle_message)
     data_branch = source[source.index("if notification_type == 'data':"):]
 
     for handler in ("_handle_v3_data_record", "_handle_v3_debug_data", "_handle_v3_crash_log"):
@@ -272,7 +272,10 @@ def test_history_records_do_not_run_on_the_mqtt_network_thread():
             f"{handler} is called inline on the MQTT network thread"
         )
         assert handler in data_branch, f"{handler} is no longer reachable"
-    assert "_data_pool.submit" in data_branch
+    assert "store(" in data_branch
+    # The other choice, `_store_now`, is for a message the data worker itself is handling.
+    assert "store = self._store_now if deferred else self._store_later" in source
+    assert "_data_pool.submit" in _code_only(MqttNotificationSubscriber._store_later)
 
 
 def test_worker_failures_are_logged_not_swallowed():
@@ -315,7 +318,7 @@ def test_cache_is_capped_against_a_burst_inside_one_window():
 
 
 def test_pruning_runs_before_the_cache_is_written():
-    source = _code_only(MqttNotificationSubscriber._on_message)
+    source = _code_only(MqttNotificationSubscriber._handle_message)
 
     prune = source.index("_prune_caches(")
     write = source.index("self._last_notification_cache[vehicle_id] =")
@@ -557,15 +560,7 @@ def test_short_sessions_are_discarded_again():
     assert "delete_charge_log" in source
 
 
-def test_new_sessions_are_rate_limited_after_one_closes():
-    from app.services.charge_logger.charge_manager import ChargeManager
-
-    source = _code_only(ChargeManager.process_metric)
-
-    assert "MIN_SESSION_GAP_SECONDS" in source
-    gap = source.index("MIN_SESSION_GAP_SECONDS")
-    start = source.index("_start_charge_session")
-    assert gap < start, "the gap check runs after the session is already created"
+# Behaviour: tests/test_database_outage.py (test_flips_within_the_gap_open_nothing).
 
 
 # ---------------------------------------------------------------------------
@@ -620,11 +615,14 @@ def test_ntfy_headers_are_sanitised():
     """
     from app import notifications
 
+    from app.notifications.channels import ntfy
+
     source = _code_only(notifications.send_ntfy_notification)
     header_block = source[source.index("headers = {"):]
 
-    assert "sanitize_header_value(encoded_title_for_header)" in header_block
-    assert "sanitize_header_value(t)" in header_block
+    assert "_utf8_header(title)" in header_block
+    assert "_utf8_header(t)" in header_block
+    assert ntfy._utf8_header("a\r\nX-Injected: b") == "a X-Injected: b"
 
 
 def test_vehicle_password_has_a_real_minimum():

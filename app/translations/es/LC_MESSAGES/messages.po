@@ -118,6 +118,15 @@ msgstr "<Contraseña del servidor>"
 msgid "<VEHICLE ID>"
 msgstr "<ID DEL VEHÍCULO>"
 
+#: app/routers/ui/vehicles.py
+#, python-format
+msgid ""
+"A confirmation mail was sent to %(address)s. Notifications go there once the link in "
+"it was opened and confirmed."
+msgstr ""
+"Se ha enviado un correo de confirmación a %(address)s. Las notificaciones se enviarán"
+" allí cuando se abra el enlace y se confirme."
+
 #: app/templates/email/admin_new_user_notification.html
 #: app/templates/email/admin_new_user_notification.txt
 msgid ""
@@ -334,6 +343,10 @@ msgstr "Añadida:"
 msgid "Additional Settings"
 msgstr "Configuración adicional"
 
+#: app/templates/confirm_email_target.html
+msgid "Address Confirmed"
+msgstr "Dirección confirmada"
+
 #: app/templates/base.html app/templates/users_management.html
 msgid "Admin"
 msgstr "Administración"
@@ -346,16 +359,8 @@ msgid "Admin Dashboard"
 msgstr "Panel de administración"
 
 #: app/routers/ui/users.py
-msgid "Admin cannot deactivate themselves."
-msgstr "Un administrador no puede desactivarse a sí mismo."
-
-#: app/routers/ui/users.py
 msgid "Admin cannot delete themselves."
 msgstr "Un administrador no puede eliminarse a sí mismo."
-
-#: app/routers/ui/users.py
-msgid "Admin cannot remove their own admin status."
-msgstr "Un administrador no puede quitarse su propio estado de administrador."
 
 #: app/routers/ui/vehicles.py
 msgid "Admin must select an owner for the vehicle."
@@ -1114,10 +1119,20 @@ msgstr "Copias de seguridad de la configuración"
 msgid "Confirm"
 msgstr "Confirmar"
 
+#: app/templates/email/email_target_confirmation.html
+msgid "Confirm Address"
+msgstr "Confirmar dirección"
+
 #: app/templates/charge_detail.html app/templates/trip_detail.html
 #: app/templates/vehicle_detail.html
 msgid "Confirm Deletion"
 msgstr "Confirmar eliminación"
+
+#: app/notifications/mail/user.py app/routers/ui/email_targets.py
+#: app/templates/confirm_email_target.html
+#: app/templates/email/email_target_confirmation.html
+msgid "Confirm E-mail Notifications"
+msgstr "Confirmar notificaciones por correo"
 
 #: app/templates/profile.html
 msgid "Confirm New Password"
@@ -1432,6 +1447,11 @@ msgstr "Unidades de distancia"
 #: app/templates/vehicle_detail.html
 msgid "Distance:"
 msgstr "Distancia:"
+
+#: app/templates/confirm_email_target.html
+#, python-format
+msgid "Do you want to receive the notifications of vehicle %(vehicle_id)s at %(address)s?"
+msgstr "¿Desea recibir las notificaciones del vehículo %(vehicle_id)s en %(address)s?"
 
 #: app/templates/login.html
 msgid "Don't have an account?"
@@ -1968,11 +1988,18 @@ msgstr "Calentando la batería"
 #: app/templates/email/unused_vehicle_warning.html
 #: app/templates/email/unused_vehicle_warning.txt
 #: app/templates/email/vehicle_auto_deleted.html
-#: app/templates/email/vehicle_auto_deleted.txt app/templates/email/verification_body.html
-#: app/templates/email/verification_body.txt
+#: app/templates/email/vehicle_auto_deleted.txt
+#: app/templates/email/vehicle_login_rejected.html
+#: app/templates/email/vehicle_login_rejected.txt
+#: app/templates/email/verification_body.html app/templates/email/verification_body.txt
 #, python-format
 msgid "Hello %(name)s,"
 msgstr "Hola %(name)s,"
+
+#: app/templates/email/email_target_confirmation.html
+#: app/templates/email/email_target_confirmation.txt
+msgid "Hello,"
+msgstr "Hola,"
 
 #: app/templates/base.html
 msgid "Hi,"
@@ -2010,7 +2037,9 @@ msgid "INFO"
 msgstr "INFO"
 
 #: app/templates/blocked_ips.html app/templates/email/admin_ip_blocked.html
-#: app/templates/email/admin_ip_blocked.txt app/templates/security_events_dashboard.html
+#: app/templates/email/admin_ip_blocked.txt app/templates/email/vehicle_login_rejected.html
+#: app/templates/email/vehicle_login_rejected.txt
+#: app/templates/security_events_dashboard.html
 msgid "IP Address"
 msgstr "Dirección IP"
 
@@ -2054,6 +2083,17 @@ msgid ""
 msgstr ""
 "Si no se recibe ninguna comunicación en un plazo de 7 días, el vehículo se eliminará "
 "automáticamente del servidor."
+
+#: app/templates/email/vehicle_login_rejected.html
+#: app/templates/email/vehicle_login_rejected.txt
+msgid ""
+"If the vehicle is not supposed to be connected, or you do not know the address, "
+"someone else may be trying. They were refused each time, so there is nothing you need"
+" to do."
+msgstr ""
+"Si el vehículo no debería estar conectado o no reconoce la dirección, puede que lo "
+"esté intentando otra persona. Se le ha rechazado cada vez, así que no tiene que hacer"
+" nada."
 
 #: app/templates/email/admin_ip_blocked.html app/templates/email/admin_ip_blocked.txt
 msgid "If this appears to be malicious activity, consider:"
@@ -2100,10 +2140,24 @@ msgstr ""
 "Si no solicitó restablecer la contraseña, ignore este correo. Su contraseña "
 "permanecerá sin cambios."
 
+#: app/templates/email/email_target_confirmation.html
+#: app/templates/email/email_target_confirmation.txt
+msgid "If you do not want them, ignore this mail. Nothing will be sent to you."
+msgstr "Si no las desea, ignore este correo. No se le enviará nada."
+
+#: app/templates/confirm_email_target.html
+msgid "If you do not want them, just close this page. Nothing will be sent."
+msgstr "Si no las desea, cierre esta página. No se enviará nada."
+
 #: app/templates/email/account_deletion_warning.html
 #: app/templates/email/account_deletion_warning.txt
 msgid "If you no longer need this account, no action is required."
 msgstr "Si ya no necesita esta cuenta, no es necesario hacer nada."
+
+#: app/templates/email/email_target_confirmation.html
+#: app/templates/email/email_target_confirmation.txt
+msgid "If you want to receive them, open this link and confirm:"
+msgstr "Si desea recibirlas, abra este enlace y confirme:"
 
 # register
 #: app/templates/email/vehicle_auto_deleted.txt
@@ -2230,6 +2284,10 @@ msgstr ""
 msgid "Invalid 2FA code. Please try again."
 msgstr "Código 2FA no válido. Inténtelo de nuevo."
 
+#: app/templates/confirm_email_target.html
+msgid "Invalid Confirmation Link"
+msgstr "Enlace de confirmación no válido"
+
 #: app/routers/ui/auth.py app/templates/reset_password_invalid.html
 msgid "Invalid Reset Link"
 msgstr "Enlace de restablecimiento no válido"
@@ -2253,6 +2311,14 @@ msgstr "Envío de formulario no válido"
 #: app/routers/ui/__init__.py
 msgid "Invalid input. Please check the form."
 msgstr "Entrada no válida. Revise el formulario."
+
+#: app/utils/push_targets.py
+msgid ""
+"Invalid ntfy topic: only letters, digits, '.', '_' and '-' are allowed, at most 100 "
+"characters. Enter the topic name, not its URL."
+msgstr ""
+"Tema de ntfy no válido: solo se permiten letras, dígitos, «.», «_» y «-», con un "
+"máximo de 100 caracteres. Introduce el nombre del tema, no su URL."
 
 #: app/csrf_protection.py
 msgid "Invalid or expired CSRF token. Please try again."
@@ -2351,6 +2417,7 @@ msgstr "Último mes"
 
 #: app/templates/email/admin_lifecycle_vehicle.html
 #: app/templates/email/unused_vehicle_warning.html
+#: app/templates/email/vehicle_login_rejected.html
 msgid "Last Seen"
 msgstr "Última conexión"
 
@@ -2380,6 +2447,7 @@ msgstr "Última posición"
 
 #: app/templates/email/admin_lifecycle_vehicle.txt
 #: app/templates/email/unused_vehicle_warning.txt
+#: app/templates/email/vehicle_login_rejected.txt
 msgid "Last seen"
 msgstr "Última conexión"
 
@@ -2498,6 +2566,7 @@ msgid "Log In to Keep My Account"
 msgstr "Iniciar sesión para conservar mi cuenta"
 
 #: app/templates/email/unused_vehicle_warning.html
+#: app/templates/email/vehicle_login_rejected.html
 msgid "Log In to Manage Vehicle"
 msgstr "Iniciar sesión para gestionar el vehículo"
 
@@ -2694,6 +2763,28 @@ msgstr "Mensual"
 msgid "More secure than passwords - resistant to phishing"
 msgstr "Más seguro que las contraseñas: resistente al phishing"
 
+#: app/templates/email/vehicle_login_rejected.html
+#: app/templates/email/vehicle_login_rejected.txt
+msgid ""
+"Most likely the password in the module differs from the one stored on this server. "
+"Enter the server password from the settings of the vehicle on this server in the "
+"module again."
+msgstr ""
+"Lo más probable es que la contraseña del módulo no coincida con la guardada en este "
+"servidor. Vuelva a introducir en el módulo la contraseña del servidor que figura en "
+"los ajustes del vehículo en este servidor."
+
+#: app/templates/email/vehicle_login_rejected.html
+#: app/templates/email/vehicle_login_rejected.txt
+#, python-format
+msgid ""
+"Most likely the user name in the module is wrong. For the server connection V3 (MQTT)"
+" it must be the vehicle ID, written exactly like this: %(vehicle_id)s"
+msgstr ""
+"Lo más probable es que el nombre de usuario del módulo sea incorrecto. Para la "
+"conexión V3 (MQTT) debe ser el ID del vehículo, escrito exactamente así: "
+"%(vehicle_id)s"
+
 #: app/templates/_vehicle_overview.html
 msgid "Motor temperature"
 msgstr "Temperatura del motor"
@@ -2757,7 +2848,9 @@ msgid "Network error: "
 msgstr "Error de red: "
 
 #: app/templates/_live_view_labels.html app/templates/admin_dashboard.html
-#: app/templates/index.html app/templates/profile.html app/templates/users_management.html
+#: app/templates/email/vehicle_login_rejected.html
+#: app/templates/email/vehicle_login_rejected.txt app/templates/index.html
+#: app/templates/profile.html app/templates/users_management.html
 msgid "Never"
 msgstr "Nunca"
 
@@ -2958,6 +3051,10 @@ msgstr "No tiene autorización para ver los detalles de este vehículo."
 #: app/routers/ui/vehicles.py
 msgid "Not authorized."
 msgstr "No autorizado."
+
+#: app/templates/_vehicle_notifications.html
+msgid "Not confirmed yet"
+msgstr "Aún sin confirmar"
 
 #: app/templates/admin_dashboard.html
 msgid "Not fetched yet"
@@ -3372,12 +3469,16 @@ msgstr "PyOVMS Control"
 #: app/templates/email/admin_new_user_notification.txt
 #: app/templates/email/admin_support_mode_enabled.html
 #: app/templates/email/admin_support_mode_enabled.txt
+#: app/templates/email/email_target_confirmation.html
+#: app/templates/email/email_target_confirmation.txt
 #: app/templates/email/password_reset_body.html app/templates/email/password_reset_body.txt
 #: app/templates/email/unused_vehicle_warning.html
 #: app/templates/email/unused_vehicle_warning.txt
 #: app/templates/email/vehicle_auto_deleted.html
-#: app/templates/email/vehicle_auto_deleted.txt app/templates/email/verification_body.html
-#: app/templates/email/verification_body.txt
+#: app/templates/email/vehicle_auto_deleted.txt
+#: app/templates/email/vehicle_login_rejected.html
+#: app/templates/email/vehicle_login_rejected.txt
+#: app/templates/email/verification_body.html app/templates/email/verification_body.txt
 msgid "PyOVMS Control Server"
 msgstr "Servidor de control PyOVMS"
 
@@ -3769,6 +3870,10 @@ msgstr "Enviar"
 #: app/templates/forgot_password.html
 msgid "Send Reset Instructions"
 msgstr "Enviar instrucciones de restablecimiento"
+
+#: app/templates/_vehicle_notifications.html
+msgid "Send link again"
+msgstr "Enviar el enlace de nuevo"
 
 #: app/templates/vehicle_detail.html
 msgid "Sensor"
@@ -4223,6 +4328,10 @@ msgstr "El equipo de PyOVMS"
 msgid "The TOTP secret itself never changes, only the encryption key protecting it."
 msgstr "El secreto TOTP en sí nunca cambia, solo la clave de cifrado que lo protege."
 
+#: app/models/api.py
+msgid "The URL contains characters that are not allowed."
+msgstr "La URL contiene caracteres no permitidos."
+
 #: app/templates/edit_vehicle.html
 msgid "The Vehicle ID cannot be changed after creation."
 msgstr "El ID del vehículo no se puede cambiar después de su creación."
@@ -4239,6 +4348,12 @@ msgid ""
 msgstr ""
 "La cuenta se eliminará automáticamente en 7 días, salvo que el usuario inicie sesión "
 "o registre un vehículo."
+
+#: app/templates/_vehicle_notifications.html
+msgid "The address receives a mail with a link and gets notifications once that is confirmed."
+msgstr ""
+"La dirección recibe un correo con un enlace y obtiene las notificaciones una vez "
+"confirmado."
 
 #: app/templates/email/admin_ip_blocked.html app/templates/email/admin_ip_blocked.txt
 #, python-format
@@ -4263,6 +4378,10 @@ msgstr ""
 "Los campos resaltados en azul contienen sus valores. Después de guardar, active "
 "también \"Start server V3\" en la configuración de inicio automático (ver más abajo)."
 
+#: app/routers/ui/vehicles.py
+msgid "The confirmation mail could not be sent. Please try again later."
+msgstr "No se pudo enviar el correo de confirmación. Inténtelo de nuevo más tarde."
+
 #: app/routers/ui/profile.py
 #, python-format
 msgid "The email '%(email)s' is already registered."
@@ -4276,6 +4395,12 @@ msgstr "El formulario se envió con campos ausentes o inesperados."
 msgid "The full API Key."
 msgstr "La clave API completa."
 
+#: app/templates/email/email_target_confirmation.html
+#: app/templates/email/email_target_confirmation.txt
+#, python-format
+msgid "The link is valid for %(days)s days."
+msgstr "El enlace es válido durante %(days)s días."
+
 #: app/templates/register_success.html
 #, python-format
 msgid ""
@@ -4285,6 +4410,11 @@ msgstr ""
 "El enlace caducará en %(valid_hours)s horas. Si no ve el correo, revise su carpeta de"
 " spam."
 
+#: app/templates/confirm_email_target.html
+#, python-format
+msgid "The notifications of vehicle %(vehicle_id)s are now sent to %(address)s."
+msgstr "Las notificaciones del vehículo %(vehicle_id)s se envían ahora a %(address)s."
+
 #: app/templates/edit_autoprovision_profile.html
 msgid "The password the vehicle will use"
 msgstr "La contraseña que usará el vehículo"
@@ -4293,6 +4423,27 @@ msgstr "La contraseña que usará el vehículo"
 #, python-format
 msgid "The reset link will expire in %(hours)s hour(s)."
 msgstr "El enlace de restablecimiento caducará en %(hours)s hora(s)."
+
+#: app/templates/email/vehicle_login_rejected.html
+#: app/templates/email/vehicle_login_rejected.txt
+#, python-format
+msgid ""
+"The server has refused %(count)s logins over %(protocol)s for your vehicle "
+"%(vehicle_id)s since %(since)s and has not heard from the vehicle in that time."
+msgstr ""
+"Desde %(since)s, el servidor ha rechazado %(count)s inicios de sesión por "
+"%(protocol)s de su vehículo %(vehicle_id)s y en ese tiempo no ha recibido nada del "
+"vehículo."
+
+#: app/templates/email/vehicle_login_rejected.html
+#: app/templates/email/vehicle_login_rejected.txt
+msgid ""
+"The vehicle is set to protocol V2 on this server, but the module connects over V3 "
+"(MQTT). Set the vehicle to V3 or to both in its settings, or switch the module to V2."
+msgstr ""
+"El vehículo está configurado con el protocolo V2 en este servidor, pero el módulo se "
+"conecta por V3 (MQTT). Cambie el vehículo a V3 o a ambos en sus ajustes, o cambie el "
+"módulo a V2."
 
 #: app/templates/email/admin_lifecycle_vehicle.txt
 msgid "The vehicle will be automatically deleted in 7 days if no communication is received."
@@ -4338,6 +4489,15 @@ msgstr ""
 #: app/templates/email/vehicle_auto_deleted.txt
 msgid "This is an automated notice from your PyOVMS server."
 msgstr "Este es un aviso automático de su servidor PyOVMS."
+
+#: app/templates/confirm_email_target.html
+#, python-format
+msgid ""
+"This link is invalid or older than %(days)s days, or the address was removed from the"
+" vehicle. The owner of the vehicle can have a new one sent."
+msgstr ""
+"Este enlace no es válido o tiene más de %(days)s días, o la dirección se eliminó del "
+"vehículo. El propietario del vehículo puede hacer que se envíe uno nuevo."
 
 #: app/templates/email/password_reset_body.html app/templates/email/password_reset_body.txt
 #, python-format
@@ -4458,6 +4618,16 @@ msgstr "Token registrado"
 #: app/routers/ui/profile.py
 msgid "Too many attempts. Try again later."
 msgstr "Demasiados intentos. Inténtelo más tarde."
+
+#: app/routers/ui/vehicles.py
+msgid "Too many commands are already waiting for this vehicle's answer. Try again shortly."
+msgstr ""
+"Ya hay demasiados comandos esperando la respuesta de este vehículo. Inténtalo de "
+"nuevo en breve."
+
+#: app/routers/ui/vehicles.py
+msgid "Too many confirmation mails. Please try again later."
+msgstr "Demasiados correos de confirmación. Inténtelo de nuevo más tarde."
 
 #: app/routers/ui/auth.py
 msgid "Too many failed attempts. Please try again later."
@@ -4951,6 +5121,8 @@ msgstr "Eventos del vehículo"
 #: app/templates/email/unused_vehicle_warning.txt
 #: app/templates/email/vehicle_auto_deleted.html
 #: app/templates/email/vehicle_auto_deleted.txt
+#: app/templates/email/vehicle_login_rejected.html
+#: app/templates/email/vehicle_login_rejected.txt
 msgid "Vehicle ID"
 msgstr "ID del vehículo"
 
@@ -4974,6 +5146,10 @@ msgstr "El ID del vehículo solo puede contener letras, números y guiones."
 #: app/templates/email/admin_lifecycle_vehicle.html
 msgid "Vehicle Lifecycle Notification"
 msgstr "Notificación del ciclo de vida del vehículo"
+
+#: app/notifications/mail/user.py app/templates/email/vehicle_login_rejected.html
+msgid "Vehicle Login Refused"
+msgstr "Inicio de sesión del vehículo rechazado"
 
 #: app/templates/add_vehicle_wizard.html app/templates/email/admin_lifecycle_vehicle.html
 #: app/templates/email/admin_lifecycle_vehicle.txt
@@ -5184,6 +5360,10 @@ msgstr "Sí, eliminar carga"
 msgid "Yes, Delete Trip"
 msgstr "Sí, eliminar viaje"
 
+#: app/templates/confirm_email_target.html
+msgid "Yes, send them to me"
+msgstr "Sí, enviármelas"
+
 #: app/templates/vehicle_detail.html
 #, python-format
 msgid ""
@@ -5208,6 +5388,11 @@ msgstr ""
 #: app/templates/profile.html
 msgid "You have no API keys."
 msgstr "No tiene claves API."
+
+#: app/templates/email/vehicle_login_rejected.html
+#: app/templates/email/vehicle_login_rejected.txt
+msgid "You will not get this mail again for the same outage within 30 days."
+msgstr "No volverá a recibir este correo por la misma interrupción en un plazo de 30 días."
 
 #: app/templates/add_vehicle_wizard.html
 msgid ""
@@ -5464,6 +5649,16 @@ msgstr "nombre para mostrar opcional"
 msgid "since"
 msgstr "desde"
 
+#: app/templates/email/email_target_confirmation.html
+#: app/templates/email/email_target_confirmation.txt
+#, python-format
+msgid ""
+"someone wants to send the notifications of the vehicle %(vehicle_id)s to this "
+"address, for example alarms and the end of a charge."
+msgstr ""
+"alguien quiere enviar las notificaciones del vehículo %(vehicle_id)s a esta "
+"dirección, por ejemplo alarmas y el final de una carga."
+
 #: app/templates/totp_key_rotation.html
 msgid "user"
 msgstr "usuario"
@@ -5491,6 +5686,12 @@ msgstr "su@correo.com"
 
 #~ msgid "12V Battery:"
 #~ msgstr "Batería de 12V:"
+
+#~ msgid "Admin cannot deactivate themselves."
+#~ msgstr "Un administrador no puede desactivarse a sí mismo."
+
+#~ msgid "Admin cannot remove their own admin status."
+#~ msgstr "Un administrador no puede quitarse su propio estado de administrador."
 
 #~ msgid "Admins cannot view charge information."
 #~ msgstr "Los administradores no pueden ver la información de carga."
@@ -5530,6 +5731,9 @@ msgstr "su@correo.com"
 
 #~ msgid "ID"
 #~ msgstr "ID"
+
+#~ msgid "IP address"
+#~ msgstr "Dirección IP"
 
 #~ msgid "Key Metrics"
 #~ msgstr "Métricas clave"

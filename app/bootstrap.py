@@ -1,15 +1,18 @@
+import asyncio
 import logging
 import logging.handlers
 from pathlib import Path
 import secrets
 import string
 import sys
+import time
 
 from alembic.config import Config as AlembicConfig
 from alembic import command as alembic_command
 from fastapi.concurrency import run_in_threadpool
+from sqlalchemy import text
 
-from app.database import SessionLocal, init_db_models_import
+from app.database import SessionLocal, engine, init_db_models_import
 from app.models import api as models_api
 from app.models import db as models_db
 from app import crud
@@ -20,11 +23,47 @@ from app.mqtt_metrics_subscriber import mqtt_metrics_subscriber
 from app.mqtt_notification_subscriber import mqtt_notification_subscriber
 from app.mqtt_interactive_client import mqtt_interactive_client
 from app.services.disposable_email_service import disposable_email_service
+from app.utils.db_errors import is_db_unavailable
 
 module_logger = logging.getLogger(__name__)
 
+# After a reboot the database is often still starting when this server is.
+DB_STARTUP_WAIT_SECONDS = 60.0
+DB_STARTUP_RETRY_SECONDS = 2.0
+
+
+def _probe_database() -> None:
+    with engine.connect() as connection:
+        connection.execute(text("SELECT 1"))
+
+
+async def _wait_for_database() -> None:
+    """Return once the database accepts a connection; raise after DB_STARTUP_WAIT_SECONDS.
+    Only the connection is retried, never the migration."""
+    deadline = time.monotonic() + DB_STARTUP_WAIT_SECONDS
+    waiting = False
+    while True:
+        try:
+            await run_in_threadpool(_probe_database)
+            if waiting:
+                module_logger.info("The database is available now.")
+            return
+        except Exception as e:
+            if not is_db_unavailable(e) or time.monotonic() >= deadline:
+                raise
+            if not waiting:
+                reason = str(getattr(e, "orig", None) or e).strip().splitlines()
+                module_logger.warning(
+                    f"The database is not available yet, waiting up to {DB_STARTUP_WAIT_SECONDS:.0f}s: "
+                    f"{reason[0] if reason else type(e).__name__}"
+                )
+                waiting = True
+        await asyncio.sleep(DB_STARTUP_RETRY_SECONDS)
+
+
 async def run_migrations():
-    """Applies database migrations using Alembic."""
+    """Applies database migrations using Alembic. Raises if they cannot be applied: the
+    server does not start on an old schema."""
     module_logger.info("Attempting to apply database migrations...")
     try:
         alembic_cfg_path = "alembic.ini"
@@ -33,10 +72,12 @@ async def run_migrations():
 
         alembic_cfg = AlembicConfig(alembic_cfg_path)
         alembic_cfg.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+        await _wait_for_database()
         await run_in_threadpool(alembic_command.upgrade, alembic_cfg, "head")
         module_logger.info("Database migrations applied successfully (or already up-to-date).")
     except Exception as e:
-        module_logger.error(f"Failed to apply database migrations: {e}", exc_info=True)
+        module_logger.critical(f"Failed to apply database migrations, not starting: {e}", exc_info=True)
+        raise
 
 def _generate_compliant_password(length=16):
     """Generates a cryptographically secure password compliant with the app's validation rules."""

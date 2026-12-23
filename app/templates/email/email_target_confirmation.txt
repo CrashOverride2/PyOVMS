@@ -1,0 +1,13 @@
+{{ _('Hello,') }}
+
+{{ _('someone wants to send the notifications of the vehicle %(vehicle_id)s to this address, for example alarms and the end of a charge.') % {'vehicle_id': vehicle_id} }}
+
+{{ _('If you want to receive them, open this link and confirm:') }}
+{{ confirmation_link }}
+
+{{ _('The link is valid for %(days)s days.') % {'days': valid_days} }}
+
+{{ _('If you do not want them, ignore this mail. Nothing will be sent to you.') }}
+
+{{ _('PyOVMS Control Server') }}
+{{ server_base_url }}

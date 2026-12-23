@@ -48,6 +48,8 @@ DEVICE_KEY_IDLE_VALIDITY = datetime.timedelta(days=180)
 # not turn every request into a column update.
 _EXPIRY_SLIDE_GRANULARITY = datetime.timedelta(days=1)
 
+LAST_USED_WRITE_INTERVAL = datetime.timedelta(minutes=1)
+
 
 def is_reserved_key_name(name: str) -> bool:
     """True if `name` is reserved for server-generated keys and must be rejected."""
@@ -173,7 +175,16 @@ def get_api_key_by_id_and_user(db: Session, api_key_id: int, user_id: int) -> Op
     return db.query(models_db.ApiKey).filter(models_db.ApiKey.id == api_key_id, models_db.ApiKey.user_id == user_id).first()
 
 def update_api_key_last_used(db: Session, api_key_db: models_db.ApiKey) -> models_db.ApiKey:
+    """Note that the key was used, at most once per LAST_USED_WRITE_INTERVAL. The expiry
+    slide goes with the write."""
     now = datetime.datetime.now(datetime.timezone.utc)
+    last_used = api_key_db.last_used_at
+    if last_used is not None:
+        if last_used.tzinfo is None:
+            last_used = last_used.replace(tzinfo=datetime.timezone.utc)
+        if datetime.timedelta(0) <= now - last_used < LAST_USED_WRITE_INTERVAL:
+            return api_key_db
+
     api_key_db.last_used_at = now
     slide_device_key_expiry(api_key_db, now=now)
     db.commit()

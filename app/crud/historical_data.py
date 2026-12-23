@@ -4,6 +4,7 @@ import datetime
 from typing import Optional, List, Dict, Any
 
 from app.models import db as models_db
+from app.utils.db_errors import is_db_unavailable
 from app.utils.timestamps import as_utc
 import logging
 
@@ -11,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_DATA_PAYLOAD_BYTES = 65_536   # 64 KiB per record
 _MAX_ROWS_PER_VEHICLE = 10_000     # hard cap; oldest rows pruned when exceeded
+_MAX_RECORD_NUMBER = 2**31 - 1     # the Integer column
 _CRASH_LOG_RETENTION_DAYS = 90    # crash logs expire after this, not forever
 
 def save_historical_data(db: Session, vehicle_db_obj: models_db.Vehicle, data_payload: str,
@@ -21,6 +23,13 @@ def save_historical_data(db: Session, vehicle_db_obj: models_db.Vehicle, data_pa
                          allow_update: bool = True):
     if not vehicle_db_obj:
         return None
+
+    if record_number is not None and abs(record_number) > _MAX_RECORD_NUMBER:
+        logger.warning(f"Historical record of {vehicle_db_obj.vehicle_id} has an impossible number; dropped.")
+        return None
+    if data_payload:
+        # PostgreSQL stores no NUL in a text column.
+        data_payload = data_payload.replace('\x00', '')
 
     # Enforce maximum payload size
     if data_payload and len(data_payload.encode('utf-8', errors='replace')) > _MAX_DATA_PAYLOAD_BYTES:
@@ -100,8 +109,11 @@ def save_historical_data(db: Session, vehicle_db_obj: models_db.Vehicle, data_pa
     try:
         db.commit()
     except Exception as e:
-        logger.error(f"DB commit error in save_historical_data: {e}", exc_info=True)
         db.rollback()
+        if is_db_unavailable(e):
+            # The caller's to retry, or to leave unacknowledged.
+            raise
+        logger.error(f"DB commit error in save_historical_data: {e}", exc_info=True)
         return None
 
     return db_entry

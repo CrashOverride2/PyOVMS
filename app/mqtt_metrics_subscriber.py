@@ -1,5 +1,6 @@
 import paho.mqtt.client as mqtt
 import logging
+import secrets
 import datetime
 import threading
 import time
@@ -11,6 +12,7 @@ from app import crud
 from app.database import engine
 from app.metrics_manager import metrics_manager
 from app.utils import mqtt_topic_auth
+from app.utils.db_errors import is_db_unavailable, log_db_unavailable
 from app.services.charge_logger.charge_manager import charge_manager
 from app.services.event_logger.event_manager import event_manager
 from app.services.metric_history.recorder import metric_recorder
@@ -34,6 +36,9 @@ class MqttMetricsSubscriber:
     # A broken clock stays broken and the module republishes it on every wake-up, so
     # the warning is rate limited per vehicle. It says the same thing the tenth time.
     CLOCK_WARNING_INTERVAL_SECONDS = 3600
+
+    # The value is kept in memory and sent to every open dashboard.
+    MAX_METRIC_PAYLOAD_BYTES = 16 * 1024
 
     EVENT_TOPIC = "ovms/+/+/event/#"
     EVENT_RESUBSCRIBE_SECONDS = 60
@@ -61,7 +66,8 @@ class MqttMetricsSubscriber:
             logger.warning("MQTT Metrics Subscriber disabled: Broker host not configured.")
             return
 
-        self._client = mqtt.Client(client_id="pyovms_metrics_subscriber")
+        # Not a fixed id, which anyone with a broker login could take.
+        self._client = mqtt.Client(client_id=f"pyovms_metrics_subscriber_{secrets.token_hex(4)}")
         self._client.username_pw_set(username, password)
 
         self._client.on_connect = self._on_connect
@@ -70,10 +76,15 @@ class MqttMetricsSubscriber:
         self._client.on_disconnect = self._on_disconnect
 
         try:
-            self._client.connect(settings.MQTT_BROKER_HOST, settings.MQTT_BROKER_PORT, 60)
+            # The loop makes the first attempt too, so a broker that starts later is no problem.
+            self._client.on_connect_fail = self._on_connect_fail
+            self._client.connect_async(settings.MQTT_BROKER_HOST, settings.MQTT_BROKER_PORT, 60)
             self._client.loop_start()
         except Exception as e:
             logger.error(f"MQTT Metrics Subscriber failed to connect: {e}", exc_info=True)
+
+    def _on_connect_fail(self, client, userdata):
+        logger.warning("MQTT Metrics Subscriber cannot reach the broker; retrying.")
 
     def _on_connect(self, client, userdata, flags, rc):
         if rc == 0:
@@ -160,6 +171,9 @@ class MqttMetricsSubscriber:
             if not metric_name or len(parts) > 12:
                 logger.debug(f"Dropping metric with excessive topic depth or empty name on {msg.topic}")
                 return
+            if len(msg.payload) > self.MAX_METRIC_PAYLOAD_BYTES:
+                logger.warning(f"Dropping a {len(msg.payload)} byte metric value of '{vehicle_id}'.")
+                return
             try:
                 metric_value = msg.payload.decode('utf-8').strip()
             except UnicodeDecodeError:
@@ -196,7 +210,10 @@ class MqttMetricsSubscriber:
                 except Exception as e:
                     # The event log is an addition: its failure must not cost this
                     # message its `last_seen_v3` update below.
-                    logger.error(f"Vehicle event log failed on {msg.topic}: {e}", exc_info=True)
+                    if is_db_unavailable(e):
+                        log_db_unavailable(logger, "vehicle event log", e)
+                    else:
+                        logger.error(f"Vehicle event log failed on {msg.topic}: {e}", exc_info=True)
 
             if msg.retain:
                 if metric_changed:
@@ -219,15 +236,26 @@ class MqttMetricsSubscriber:
                 # quiet for a year it was deleted on the spot, with no second warning.
                 vehicle_db = crud.vehicle.update_vehicle_last_seen_v3(db, vehicle_id, timestamp)
                 if not vehicle_db:
-                    mqtt_topic_auth.clear_cache()
+                    # Only this one; the cache stands in for the others during an outage.
+                    mqtt_topic_auth.forget(vehicle_id)
                     return
 
                 self._last_seen_write_at[vehicle_id] = time.monotonic()
                 logger.debug(f"Updated last_seen_v3 for vehicle '{vehicle_id}' to {timestamp} based on metric '{metric_name}'")
+            except Exception as e:
+                if not is_db_unavailable(e):
+                    raise
+                # Throttled like a write: each attempt may hold up the MQTT thread.
+                db.rollback()
+                self._last_seen_write_at[vehicle_id] = time.monotonic()
+                log_db_unavailable(logger, "last_seen_v3", e)
             finally:
                 db.close()
                 
         except Exception as e:
+            if is_db_unavailable(e):
+                log_db_unavailable(logger, "MQTT metric", e)
+                return
             logger.error(f"Error processing MQTT metric message on topic {msg.topic}: {e}", exc_info=True)
 
     def _on_event(self, msg, parts):
@@ -348,6 +376,11 @@ class MqttMetricsSubscriber:
             f"{vehicle_timestamp.isoformat()} is {abs(skew):.0f}s from server time; "
             f"using server time instead."
         )
+
+    def forget(self, vehicle_id: str):
+        """The vehicle was deleted or renamed; see app/services/vehicle_state.py."""
+        for held in (self._clock_offsets, self._clock_warned_at, self._last_seen_write_at):
+            held.pop(vehicle_id, None)
 
     def disconnect(self):
         self._cancel_event_retry()

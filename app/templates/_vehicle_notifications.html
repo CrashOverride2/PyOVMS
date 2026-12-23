@@ -20,6 +20,14 @@
             {% elif sub.push_type == 'email' %}
             <span class="inline-flex items-center justify-center min-w-[7rem] px-3 py-1 rounded-full text-sm font-medium bg-yellow-900/50 text-yellow-400 border border-yellow-500/30">{{ _('Email') }}</span>
             <span class="text-text-secondary">{{ sub.endpoint }}</span>
+            {% if not sub.confirmed %}
+            <span class="text-xs text-yellow-400">{{ _('Not confirmed yet') }}</span>
+            <form method="POST" action="{{ request.url_for('ui_add_email_recipient', vehicle_module_id=vehicle.vehicle_id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="notification_email" value="{{ sub.endpoint }}">
+                <button type="submit" class="text-xs text-blue-400 hover:text-blue-300 underline ml-1">{{ _('Send link again') }}</button>
+            </form>
+            {% endif %}
             {% endif %}
             {% if sub.push_type in ('fcm', 'apns', 'up') and sub.device_id != 'legacy' %}
             <span class="text-text-secondary font-mono text-xs opacity-50" title="{{ _('Device ID') }}: {{ sub.device_id }}">…{{ sub.device_id[-8:] }}</span>
@@ -120,6 +128,7 @@
                 <label class="block text-xs text-text-secondary mb-1">{{ _('Email Address') }} *</label>
                 <input type="email" name="notification_email" required placeholder="alerts@example.com"
                        class="w-full bg-gray-700 border border-gray-600 rounded px-2 py-1.5 text-sm text-text-primary focus:outline-none focus:border-neon-blue">
+                <p class="mt-1 text-xs text-gray-500">{{ _('The address receives a mail with a link and gets notifications once that is confirmed.') }}</p>
             </div>
             <div class="flex gap-2">
                 <button type="submit" class="px-3 py-1.5 text-sm bg-neon-blue text-black font-medium rounded hover:bg-blue-400">{{ _('Add') }}</button>

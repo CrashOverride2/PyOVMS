@@ -41,6 +41,8 @@ class WebSocketConnectionManager:
         self.connection_users: Dict[str, int] = {}
         self._lock = asyncio.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        # The closes nobody waits for; asyncio itself holds a task only weakly.
+        self._closing: Set[asyncio.Task] = set()
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Remember the event loop the sockets live on, for broadcast_threadsafe()."""
@@ -169,7 +171,7 @@ class WebSocketConnectionManager:
                 await asyncio.wait_for(ws.send_bytes(frame), timeout=settings.WS_SEND_TIMEOUT_SECONDS)
             except Exception as e:
                 logger.warning(f"Send error for client '{client_id}' on topic '{topic}': {e}. Marking for disconnect.")
-                await self.disconnect(client_id)
+                await self.disconnect(client_id, wait=False)
 
     async def disconnect_user(self, user_id: int, code: int = 1008) -> int:
         """
@@ -190,8 +192,8 @@ class WebSocketConnectionManager:
         worker only — the same in-process limit as the notification toasts.
         """
         client_ids = [cid for cid, uid in self.connection_users.items() if uid == user_id]
-        for client_id in client_ids:
-            await self.disconnect(client_id, code=code)
+        # Together: one tab that has stopped reading must not hold the others open.
+        await asyncio.gather(*(self.disconnect(client_id, code=code) for client_id in client_ids))
         return len(client_ids)
 
     async def connect(self, websocket: WebSocket, client_id: str, user_id: Optional[int] = None):
@@ -203,21 +205,13 @@ class WebSocketConnectionManager:
                 self.connection_users[client_id] = user_id
         logger.info(f"WebSocket client '{client_id}' connected.")
 
-    async def disconnect(self, client_id: str, code: int = 1000):
-        """
-        Removes a WebSocket connection and all its subscriptions.
+    async def disconnect(self, client_id: str, code: int = 1000, wait: bool = True):
+        """Removes a WebSocket connection and all its subscriptions.
 
-        The bookkeeping runs first and unconditionally; closing the socket is best effort
-        and comes last. A client that simply vanished — closed tab, phone off the network —
-        is the *normal* way a connection ends, and closing a socket whose peer is already
-        gone raises: uvicorn signals ClientDisconnected and starlette re-raises it as
-        WebSocketDisconnect(1006), which is not a RuntimeError. That escaped from here,
-        with two consequences. The subscription cleanup below the close never ran, so the
-        client id stayed in `subscriptions` forever: the topic never emptied and the
-        broadcaster kept querying the database, parsing messages and packing a payload for
-        that vehicle every 2 seconds, for nobody, until the next restart. And because the
-        endpoint calls this from its `finally`, the exception propagated out of the ASGI
-        app, so every ordinary disconnect printed a full traceback into the log.
+        The bookkeeping runs first and unconditionally; closing the socket is best effort, as
+        a vanished client is the normal way a connection ends and closing it raises.
+        `wait=False` leaves the close to a task of its own, for senders reaping a client that
+        has stopped reading.
         """
         async with self._lock:
             ws = self.active_connections.pop(client_id, None)
@@ -234,6 +228,15 @@ class WebSocketConnectionManager:
             # endpoint's `finally` reaps the same client a moment later.
             return
 
+        if wait:
+            await self._close_socket(ws, client_id, code)
+        else:
+            task = asyncio.create_task(self._close_socket(ws, client_id, code))
+            self._closing.add(task)
+            task.add_done_callback(self._closing.discard)
+
+    async def _close_socket(self, ws: WebSocket, client_id: str, code: int) -> None:
+        """Best effort and bounded like a send: unbounded, one dead peer held the broadcaster."""
         try:
             # Nothing to send once either side has said goodbye; skipping it here is what
             # keeps the common case quiet. The guard is not sufficient on its own: a send
@@ -242,11 +245,11 @@ class WebSocketConnectionManager:
                 ws.application_state is not WebSocketState.DISCONNECTED
                 and ws.client_state is not WebSocketState.DISCONNECTED
             ):
-                await ws.close(code=code)
+                await asyncio.wait_for(ws.close(code=code), timeout=settings.WS_SEND_TIMEOUT_SECONDS)
         except Exception as e:
             # Deliberately not a bare `except`: CancelledError is a BaseException and must
             # keep propagating during shutdown.
-            logger.debug(f"Closing websocket connection for '{client_id}': {e}")
+            logger.debug(f"Closing websocket connection for '{client_id}': {e!r}")
 
         logger.info(f"WebSocket client '{client_id}' disconnected and cleaned up.")
 
@@ -325,6 +328,6 @@ class WebSocketConnectionManager:
         
         if clients_to_disconnect:
             for client_id in clients_to_disconnect:
-                await self.disconnect(client_id)
+                await self.disconnect(client_id, wait=False)
 
 manager = WebSocketConnectionManager()

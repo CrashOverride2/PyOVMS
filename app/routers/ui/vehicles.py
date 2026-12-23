@@ -22,8 +22,12 @@ from app.models import db as models_db
 from app.utils.crypto import decrypt_data
 from app.utils.csv_safety import sanitize_csv_cell, sanitize_csv_row
 from app.utils.email_validation import InvalidEmailAddress, validate_email_address
-from . import templates, get_common_template_vars, get_translator
-from app.dependencies import require_current_user_from_cookie_fully_authenticated
+from app.utils.push_targets import (
+    INVALID_NTFY_TOPIC_MESSAGE, is_valid_ntfy_topic, normalize_ntfy_topic,
+)
+from . import templates, get_common_template_vars, get_request_locale, get_translator
+from app.dependencies import RowId, require_current_user_from_cookie_fully_authenticated
+from app.services.command_slots import TooManyCommands, command_slot
 from app.services.vehicle_service import (
     KartoDeletionFailed,
     send_command_to_vehicle,
@@ -42,7 +46,7 @@ from app.utils.vehicle_access import (
     support_active,
     vehicle_access,
 )
-from app.services import support_mode
+from app.services import email_target_confirmation, support_mode
 from app import notifications
 from app.csrf_protection import verify_csrf_token, get_csrf_token
 import logging
@@ -257,7 +261,7 @@ def ui_add_vehicle_submit_route(
 
 @router.get("/{vehicle_db_id}/edit", response_class=HTMLResponse, name="ui_edit_vehicle_form")
 def ui_edit_vehicle_form_route(
-    request: Request, vehicle_db_id: int, db: Session = Depends(get_db),
+    request: Request, vehicle_db_id: RowId, db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_current_user_from_cookie_fully_authenticated)
 ):
     _ = get_translator(request)
@@ -290,7 +294,7 @@ def ui_edit_vehicle_form_route(
 
 @router.post("/{vehicle_db_id}/edit", response_class=RedirectResponse, name="ui_edit_vehicle_submit")
 def ui_edit_vehicle_submit_route(
-    request: Request, vehicle_db_id: int,
+    request: Request, vehicle_db_id: RowId,
     vehicle_id: str = Form(...), vehicle_name: Optional[str] = Form(None),
     server_password: Optional[str] = Form(None), module_password: Optional[str] = Form(None),
     protocol: str = Form('both'), notification_preference: Optional[str] = Form('v3'),
@@ -370,7 +374,7 @@ def ui_edit_vehicle_submit_route(
 
 @router.post("/{vehicle_db_id}/delete", response_class=RedirectResponse, name="ui_delete_vehicle")
 async def ui_delete_vehicle_route(
-    request: Request, vehicle_db_id: int,
+    request: Request, vehicle_db_id: RowId,
     delete_confirmation: str = Form(...),
     csrf_token: str = Form(...),
     db: Session = Depends(get_db),
@@ -409,7 +413,8 @@ async def ui_delete_vehicle_route(
     car_conn = manager.get_car_connection(vehicle_to_delete.vehicle_id)
     if car_conn: await car_conn.close() 
 
-    crud.vehicle.delete_vehicle(db, vehicle_db_id)
+    # Off the loop: the rows of a vehicle with a long history take their time.
+    await run_in_threadpool(crud.vehicle.delete_vehicle, db, vehicle_db_id)
     return RedirectResponse(url=f"{_dashboard_url(request, current_user)}?success_message={quote_plus(_("Vehicle '%(id)s' deleted successfully.") % {'id': vehicle_to_delete.vehicle_id})}", status_code=status.HTTP_303_SEE_OTHER)
 
 def _load_vehicle_detail(
@@ -598,7 +603,8 @@ def ui_add_ntfy_subscription_route(
     ntfy_topic: str = Form(...),
     ntfy_server_url: Optional[str] = Form(None),
     ntfy_auth_method: Optional[str] = Form(None),
-    ntfy_auth_token: Optional[str] = Form(None),
+    # One token field per method; the hidden ones are submitted as well.
+    ntfy_auth_token: List[str] = Form([]),
     ntfy_auth_user: Optional[str] = Form(None),
     ntfy_auth_password: Optional[str] = Form(None),
     ntfy_auth_query_param_name: Optional[str] = Form(None),
@@ -621,22 +627,26 @@ def ui_add_ntfy_subscription_route(
     if not is_vehicle_owner(current_user, vehicle_db):
         return RedirectResponse(url=f"{_dashboard_url(request, current_user)}?error_message={quote_plus(_("Not authorized."))}", status_code=status.HTTP_303_SEE_OTHER)
 
-    topic = ntfy_topic.strip()
+    topic = normalize_ntfy_topic(ntfy_topic)
     if not topic:
         return RedirectResponse(url=f"{detail_url}?error_message={quote_plus(_("ntfy topic cannot be empty."))}", status_code=status.HTTP_303_SEE_OTHER)
+    if not is_valid_ntfy_topic(topic):
+        return RedirectResponse(url=f"{detail_url}?error_message={quote_plus(_(INVALID_NTFY_TOPIC_MESSAGE))}", status_code=status.HTTP_303_SEE_OTHER)
 
     if ntfy_server_url:
         try:
-            models_api._validate_ntfy_server_url(ntfy_server_url)
+            ntfy_server_url = models_api._validate_ntfy_server_url(ntfy_server_url)
         except ValueError as e:
-            return RedirectResponse(url=f"{detail_url}?error_message={quote_plus(str(e))}", status_code=status.HTTP_303_SEE_OTHER)
+            return RedirectResponse(url=f"{detail_url}?error_message={quote_plus(_(str(e)))}", status_code=status.HTTP_303_SEE_OTHER)
 
+    # In the form's order: bearer first, query second. Only the chosen method's counts.
+    token = next(iter(ntfy_auth_token[-1:] if ntfy_auth_method == "query" else ntfy_auth_token[:1]), None)
     crud.push_subscription.add_manual_ntfy(
         db, vehicle_db.id,
         topic=topic,
         server_url=ntfy_server_url or None,
         auth_method=ntfy_auth_method if ntfy_auth_method and ntfy_auth_method != "none" else None,
-        auth_token=ntfy_auth_token or None,
+        auth_token=token or None,
         auth_user=ntfy_auth_user or None,
         auth_password=ntfy_auth_password or None,
         auth_query_param_name=ntfy_auth_query_param_name or None,
@@ -675,9 +685,18 @@ def ui_add_email_recipient_route(
     except InvalidEmailAddress:
         return RedirectResponse(url=f"{detail_url}?error_message={quote_plus(_("Invalid email address."))}", status_code=status.HTTP_303_SEE_OTHER)
 
-    crud.push_subscription.add_manual_email(db, vehicle_db.id, email)
-    db.commit()
-    return RedirectResponse(url=f"{detail_url}?success_message={quote_plus(_("Email recipient added."))}", status_code=status.HTTP_303_SEE_OTHER)
+    try:
+        target, accepted = email_target_confirmation.add_target(
+            db, request, current_user, vehicle_db, email, get_request_locale(request))
+    except email_target_confirmation.TooManyConfirmations:
+        return RedirectResponse(url=f"{detail_url}?error_message={quote_plus(_("Too many confirmation mails. Please try again later."))}", status_code=status.HTTP_303_SEE_OTHER)
+    if not accepted:
+        return RedirectResponse(url=f"{detail_url}?error_message={quote_plus(_("The confirmation mail could not be sent. Please try again later."))}", status_code=status.HTTP_303_SEE_OTHER)
+    if target.confirmed:
+        message = _("Email recipient added.")
+    else:
+        message = _("A confirmation mail was sent to %(address)s. Notifications go there once the link in it was opened and confirmed.") % {"address": email}
+    return RedirectResponse(url=f"{detail_url}?success_message={quote_plus(message)}", status_code=status.HTTP_303_SEE_OTHER)
 
 
 @router.post("/{vehicle_module_id}/push/{subscription_id}/delete", response_class=RedirectResponse, name="ui_delete_push_subscription")
@@ -705,6 +724,21 @@ def ui_delete_push_subscription_route(
     return RedirectResponse(url=f"{request.url_for('ui_vehicle_detail_page', vehicle_module_id=vehicle_module_id.upper())}?success_message={quote_plus(_("Push subscription removed."))}", status_code=status.HTTP_303_SEE_OTHER)
 
 
+def _vehicle_to_command(
+    db: Session, vehicle_module_id: str, user: models_db.User, command: str, ip: Optional[str]
+) -> models_db.Vehicle:
+    """As its namesake in routers/api/main.py: checked, and the connection given back."""
+    vehicle_db = crud.vehicle.get_vehicle_by_vehicle_id(db, vehicle_module_id.upper())
+    if not vehicle_db:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=N_("Vehicle not found."))
+    if not support_mode.check_vehicle_access(
+        user, vehicle_db, kind="command", ip=ip,
+        detail={"command": support_mode.summarize_command(command), "via": "ui"},
+    ):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to command this vehicle.")
+    db.close()
+    return vehicle_db
+
 @router.post("/{vehicle_module_id}/command-ajax", name="ui_send_command_to_vehicle_ajax")
 async def ui_send_command_to_vehicle_ajax_route(
     request: Request, vehicle_module_id: str,
@@ -719,18 +753,18 @@ async def ui_send_command_to_vehicle_ajax_route(
     except HTTPException:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="CSRF token validation failed")
 
-    vehicle_db = crud.vehicle.get_vehicle_by_vehicle_id(db, vehicle_module_id.upper())
-    if not vehicle_db:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=N_("Vehicle not found."))
-    allowed = await run_in_threadpool(
-        support_mode.check_vehicle_access, current_user, vehicle_db,
-        kind="command", ip=_client_ip(request),
-        detail={"command": support_mode.summarize_command(command_str), "via": "ui"},
-    )
-    if not allowed:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to command this vehicle.")
-
-    result = await send_command_to_vehicle(vehicle_db, command_str, protocol_preference)
+    vehicle_db = await run_in_threadpool(
+        _vehicle_to_command, db, vehicle_module_id, current_user, command_str, _client_ip(request))
+    try:
+        with command_slot(vehicle_db.vehicle_id):
+            result = await send_command_to_vehicle(vehicle_db, command_str, protocol_preference)
+    except TooManyCommands:
+        # A 200, because nginx replaces the body of a 429 on a page route.
+        _ = get_translator(request)
+        result = models_api.CommandResponse(
+            vehicle_id=vehicle_db.vehicle_id, success=False,
+            error_message=_("Too many commands are already waiting for this vehicle's answer. Try again shortly."),
+        )
     result_data = result.model_dump()
     result_data["csrf_token"] = get_csrf_token(request)
     return JSONResponse(content=result_data)
@@ -802,7 +836,7 @@ def ui_disable_support_mode_route(
 
 @router.get("/{vehicle_db_id}/crashlogs/download", name="ui_download_crash_logs")
 def download_crash_logs_csv_route(
-    request: Request, vehicle_db_id: int, db: Session = Depends(get_db),
+    request: Request, vehicle_db_id: RowId, db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_current_user_from_cookie_fully_authenticated)
 ):
     db_vehicle = crud.vehicle.get_vehicle_by_id(db, vehicle_db_id)
@@ -864,7 +898,10 @@ def ui_vehicle_datalogs_page_route(
         if 'crash' not in s['h_recordtype'].lower() and 'debug' not in s['h_recordtype'].lower()
     ]
 
-    page = max(1, page)
+    # The database refuses an offset past 64 bits and a NUL with an exception.
+    page = min(max(1, page), 1_000_000)
+    if type and "\x00" in type:
+        type = None
     records = []
     max_fields = 0
     has_more = False

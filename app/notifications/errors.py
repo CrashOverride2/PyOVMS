@@ -25,6 +25,13 @@ class TransientDeliveryError(NotificationError):
     """
 
 
+class OutboundTransportError(TransientDeliveryError):
+    """The request got no usable answer: refused, timed out, reset, TLS failure.
+
+    Raised instead of the requests exception, which quotes the full URL — here a secret.
+    """
+
+
 class OutboundBlockedError(NotificationError, ValueError):
     """An outbound URL was refused by the SSRF guard.
 

@@ -10,9 +10,12 @@ from firebase_admin import credentials, messaging
 
 from app.config import settings
 from app.notifications.errors import InvalidPushTargetError
-from app.notifications.retry import TRANSIENT_EXCEPTIONS
+from app.notifications.retry import is_transient
 
 logger = logging.getLogger(__name__)
+
+# Per attempt; firebase_admin's default is 120 s.
+HTTP_TIMEOUT_SECONDS = 20
 
 _firebase_app_initialized = False
 # initialize_firebase_app() is called from bootstrap, but a second caller on another
@@ -41,7 +44,7 @@ def initialize_firebase_app():
 
         try:
             cred = credentials.Certificate(str(cred_path))
-            firebase_admin.initialize_app(cred)
+            firebase_admin.initialize_app(cred, {"httpTimeout": HTTP_TIMEOUT_SECONDS})
             _firebase_app_initialized = True
             logger.info("Firebase Admin SDK initialized successfully for FCM.")
         except Exception as e:
@@ -50,6 +53,15 @@ def initialize_firebase_app():
 
 def is_available() -> bool:
     return _firebase_app_initialized
+
+
+def _log_sender_mismatch(device_token: str, error: Exception) -> None:
+    """The token belongs to another Firebase project, or this server's key file does; so
+    it is no proof that the token is dead."""
+    logger.error(
+        f"FCM token {device_token[:10]}... belongs to another Firebase project ({error}). "
+        "Check FCM_CREDENTIALS_PATH; the subscription is kept."
+    )
 
 
 def send_fcm_notification(
@@ -111,16 +123,19 @@ def send_fcm_notification(
         response = messaging.send(message)
         logger.info(f"FCM notification sent successfully to token starting with {device_token[:10]}...: {response}")
         return True
-    except (messaging.UnregisteredError, messaging.SenderIdMismatchError) as e:
-        raise InvalidPushTargetError(f"FCM token {device_token[:10]}... is invalid/unregistered: {e}") from e
-    except TRANSIENT_EXCEPTIONS:
-        raise  # rescheduled by the dispatcher, which does not block a worker to wait
+    except messaging.UnregisteredError as e:
+        raise InvalidPushTargetError(f"FCM token {device_token[:10]}... is unregistered: {e}") from e
+    except messaging.SenderIdMismatchError as e:
+        _log_sender_mismatch(device_token, e)
+        return False
     except firebase_admin.exceptions.InvalidArgumentError as e:
         # Can mean a malformed token OR a malformed payload - not retryable either way,
         # but not proof of a dead subscription, so do not escalate to InvalidPushTargetError.
         logger.warning(f"FCM rejected message for token {device_token[:10]}...: {e}. Will not retry.")
         return False
     except Exception as e:
+        if is_transient(e):
+            raise  # rescheduled by the dispatcher, which does not block a worker to wait
         logger.error(f"FCM send failed for token {device_token[:10]}...: {e}")
         return False
 
@@ -169,13 +184,16 @@ def send_fcm_badge_reset(device_token: str, is_apns_token: bool = False) -> bool
         messaging.send(messaging.Message(**message_args))
         logger.info(f"FCM badge reset sent to token starting with {device_token[:10]}...")
         return True
-    except (messaging.UnregisteredError, messaging.SenderIdMismatchError) as e:
-        raise InvalidPushTargetError(f"FCM token {device_token[:10]}... is invalid/unregistered: {e}") from e
-    except TRANSIENT_EXCEPTIONS:
-        raise
+    except messaging.UnregisteredError as e:
+        raise InvalidPushTargetError(f"FCM token {device_token[:10]}... is unregistered: {e}") from e
+    except messaging.SenderIdMismatchError as e:
+        _log_sender_mismatch(device_token, e)
+        return False
     except firebase_admin.exceptions.InvalidArgumentError as e:
         logger.warning(f"FCM rejected badge reset for token {device_token[:10]}...: {e}. Will not retry.")
         return False
     except Exception as e:
+        if is_transient(e):
+            raise
         logger.error(f"FCM badge reset failed for token {device_token[:10]}...: {e}")
         return False

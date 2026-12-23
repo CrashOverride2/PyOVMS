@@ -489,7 +489,95 @@ def test_a_retained_start_after_the_end_was_heard_is_a_new_charge(db, manager):
     # Heard not charging with nothing held: the left-open row is closed at once.
     assert _utc(_row(db, old_id).end_time) == last
     manager.process_metric("CAR1", "v.c.charging", "yes", NOW, retained=True)
+    manager.process_metric("CAR1", "v.b.soc", "50", NOW + datetime.timedelta(minutes=2))
     assert manager.active_sessions["CAR1"].charge_log_id != old_id
+
+
+RETAINED_BURST = (("v.c.charging", "yes"), ("v.b.soc", "60"), ("v.c.power", "7.2"), ("v.b.temp", "25"))
+
+
+def _burst(manager, at):
+    for name, value in RETAINED_BURST:
+        manager.process_metric("CAR1", name, value, at, retained=True)
+
+
+def test_a_retained_start_alone_opens_no_charge(db, manager):
+    """A module that went offline mid-charge leaves its "yes" on the broker for good."""
+    _burst(manager, NOW)
+    assert "CAR1" not in manager.active_sessions
+    assert db.query(charge_models.ChargeLog).count() == 0
+
+    manager.check_for_stale_sessions(db)
+    _burst(manager, NOW + datetime.timedelta(minutes=5))  # a broker reconnect
+
+    assert "CAR1" not in manager.active_sessions
+    assert db.query(charge_models.ChargeLog).count() == 0
+
+
+@pytest.mark.parametrize("name, value", [("v.b.soc", "61"), ("v.c.charging", "yes")])
+def test_a_retained_start_opens_with_the_first_live_message(db, manager, name, value):
+    """It starts there, not at the arrival of the retained value."""
+    _burst(manager, NOW)
+    live = NOW + datetime.timedelta(minutes=3)
+    manager.process_metric("CAR1", name, value, live)
+
+    session = manager.active_sessions["CAR1"]
+    assert session.start_time == live and session.heard_live is True
+    assert _point_count(db, session.charge_log_id) == 1
+
+    end = live + datetime.timedelta(minutes=30)
+    manager.process_metric("CAR1", "v.c.charging", "no", end)
+    row = db.query(charge_models.ChargeLog).one()
+    assert _utc(row.start_time) == live and _utc(row.end_time) == end
+
+
+def test_a_vehicle_back_after_days_leaves_no_charge(db, manager):
+    """Back online it sends its readings in any order, the "no" among them."""
+    _burst(manager, NOW)
+    back = NOW + datetime.timedelta(days=9)
+    manager.process_metric("CAR1", "v.b.soc", "80", back)
+    manager.process_metric("CAR1", "v.c.charging", "no", back + datetime.timedelta(seconds=2))
+
+    assert "CAR1" not in manager.active_sessions
+    assert db.query(charge_models.ChargeLog).count() == 0
+
+
+@pytest.mark.parametrize("retained", [True, False])
+def test_an_end_drops_the_waiting_start_and_closes_the_old_row(db, manager, retained):
+    start = NOW - datetime.timedelta(hours=3)
+    last = NOW - datetime.timedelta(hours=1)
+    old_id = _open_row(db, start, points=[(start, 20.0, 7.0), (last, 45.0, 7.0)])
+    _burst(manager, NOW)
+    assert "CAR1" not in manager.active_sessions
+
+    manager.process_metric("CAR1", "v.c.charging", "no", NOW + datetime.timedelta(minutes=5), retained=retained)
+
+    assert _utc(_row(db, old_id).end_time) == last
+    assert db.query(charge_models.ChargeLog).count() == 1
+    later = NOW + datetime.timedelta(minutes=20)
+    manager.process_metric("CAR1", "v.c.charging", "yes", later)
+    assert manager.active_sessions["CAR1"].start_time == later
+
+
+def test_a_retained_start_still_resumes_after_a_database_outage(db, manager, monkeypatch):
+    """The burst came while the database was away: the row is resumed, not doubled."""
+    from sqlalchemy.exc import OperationalError
+    from app.services.charge_logger import charge_manager as module
+    start = NOW - datetime.timedelta(hours=1)
+    last = NOW - datetime.timedelta(minutes=2)
+    log_id = _open_row(db, start, points=[(start, 20.0, 7.0), (last, 45.0, 7.0)])
+
+    def away(*a, **k):
+        raise OperationalError("SELECT 1", {}, Exception("server closed the connection"))
+
+    with monkeypatch.context() as m:
+        m.setattr(module.vehicle_crud, "get_vehicle_by_vehicle_id", away)
+        _burst(manager, NOW)
+    manager._db_retry_at = 0.0
+    manager.process_metric("CAR1", "v.b.soc", "50", NOW + datetime.timedelta(minutes=1))
+
+    assert manager.active_sessions["CAR1"].charge_log_id == log_id
+    assert db.query(charge_models.ChargeLog).count() == 1
 
 
 def test_a_failing_close_does_not_lose_the_new_charge(db, manager, monkeypatch):

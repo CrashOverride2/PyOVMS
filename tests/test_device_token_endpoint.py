@@ -486,11 +486,12 @@ def test_an_expired_key_does_not_lock_the_client_out(client, db):
 
 
 def test_an_unknown_key_is_still_counted_as_a_guess(client, db):
-    """The relaxation above must not extend to keys that were never issued."""
+    """The relaxation above must not extend to keys that were never issued; the same one
+    again counts once (tests/test_account_access_hardening.py)."""
     _make_user(db)
 
-    for _ in range(15):
-        client.get("/api/v1/auth/ping", headers={"X-API-Key": "not-a-real-key-at-all"})
+    for i in range(15):
+        client.get("/api/v1/auth/ping", headers={"X-API-Key": f"not-a-real-key-at-all-{i}"})
 
     assert security_manager.is_blocked("testclient")
 

@@ -21,7 +21,7 @@ from app import crud
 from app.models import db as models_db
 from . import templates, get_common_template_vars, get_translator
 from app.utils.i18n_markers import N_
-from app.dependencies import require_admin_user_from_cookie
+from app.dependencies import RowId, require_admin_user_from_cookie
 from app.services.mqtt_auth_manager import mqtt_manager as mqtt_auth_manager
 from app.services.disposable_email_service import (
     disposable_email_service,
@@ -156,7 +156,7 @@ def ui_admin_update_infobox_route(
 
 @router.post("/vehicles/{vehicle_db_id}/clear-auto-delete", response_class=RedirectResponse, name="ui_admin_clear_vehicle_auto_delete")
 def ui_admin_clear_vehicle_auto_delete(
-    vehicle_db_id: int,
+    vehicle_db_id: RowId,
     request: Request,
     csrf_token: str = Form(...),
     db: Session = Depends(get_db),

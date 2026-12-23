@@ -195,18 +195,24 @@ EOF
     cat << EOF > "${DOC_INSTALL_DIR}/pyovms.service"
 [Unit]
 Description=PyOVMS - Python-based OVMS Server
-After=network.target flashmq.service
-Wants=flashmq.service
+# The database and the broker, whichever this host has (a unit that is not installed is
+# ignored): at a reboot the server otherwise starts before PostgreSQL accepts connections.
+After=network-online.target postgresql.service mariadb.service mysql.service flashmq.service mosquitto.service
+Wants=network-online.target flashmq.service
 
 [Service]
 Type=simple
 Restart=always
+RestartSec=2
 WorkingDirectory=${PYOVMS_DIR}
 ExecStart=${VENV_DIR}/bin/python ${PYOVMS_DIR}/run.py
 User=${PYOVMS_USER}
 Group=${PYOVMS_GROUP}
 KillSignal=SIGINT
-TimeoutStopSec=3
+# A clean stop writes out what is only in memory: held metric history, history records
+# still queued, broker logins to revoke, unsent mail. Each step is bounded and most take
+# milliseconds; three seconds cut them off mid-way.
+TimeoutStopSec=120
 SendSIGKILL=yes
 KillMode=control-group
 StandardOutput=journal

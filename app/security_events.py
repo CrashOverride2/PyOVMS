@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import desc, func
 
 from app.models import db as models_db
+from app.security_manager import MAX_USERNAME_LENGTH, printable
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ class SecurityEventType(str, Enum):
     SUPPORT_MODE_DISABLED = "support_mode_disabled"
     SUPPORT_MODE_EXPIRED = "support_mode_expired"
     SUPPORT_ACCESS = "support_access"
+    VEHICLE_LOGIN_REJECTED = "vehicle_login_rejected"
 
 
 class SecurityEventSeverity(str, Enum):
@@ -97,6 +99,7 @@ class SecurityEventLogger:
         # is an admin reading someone else's data. Ending or expiring stays INFO.
         SecurityEventType.SUPPORT_MODE_ENABLED: SecurityEventSeverity.WARNING,
         SecurityEventType.SUPPORT_ACCESS: SecurityEventSeverity.WARNING,
+        SecurityEventType.VEHICLE_LOGIN_REJECTED: SecurityEventSeverity.WARNING,
     }
 
     @staticmethod
@@ -133,6 +136,9 @@ class SecurityEventLogger:
                 SecurityEventSeverity.INFO
             )
 
+        # Unvalidated on a failed login.
+        username = username[:MAX_USERNAME_LENGTH] if username else username
+
         event = models_db.SecurityEvent(
             event_type=event_type.value,
             severity=severity.value,
@@ -157,7 +163,7 @@ class SecurityEventLogger:
 
         logger.log(
             log_level,
-            f"Security Event: {event_type.value} | User: {username or 'N/A'} | "
+            f"Security Event: {event_type.value} | User: {printable(username) or 'N/A'} | "
             f"IP: {ip_address or 'N/A'} | Details: {details}"
         )
 

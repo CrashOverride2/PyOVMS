@@ -2,13 +2,14 @@ import logging
 import datetime
 import threading
 import time
-from typing import Dict, Optional, NamedTuple
+from typing import Any, Dict, List, Optional, NamedTuple
 from sqlalchemy.orm import Session
 from uuid import UUID
 
 from app.config import settings
 from app.database import SessionLocal
 from app.metrics_manager import metrics_manager
+from app.utils.db_errors import is_db_unavailable, log_db_unavailable
 from app.utils.timestamps import as_utc
 from sqlalchemy import func
 from . import crud, models
@@ -39,6 +40,15 @@ class ActiveChargeSession(NamedTuple):
     # that it is closed as the orphan it still is (`_close_open_row`).
     heard_live: bool = True
 
+class _ChargeEdge(NamedTuple):
+    """One change of `v.c.charging`, as it was when it arrived."""
+    charging: bool
+    timestamp: datetime.datetime
+    retained: bool
+    previously: Optional[bool]
+    metrics: Dict[str, Any]
+
+
 class ChargeManager:
     """
     A singleton class to manage active vehicle charging sessions.
@@ -62,9 +72,19 @@ class ChargeManager:
     # module imports this one (a test keeps the two equal).
     ORPHAN_CLOCK_MARGIN_SECONDS = 300
 
+    ENABLED_CACHE_SECONDS = 60.0
+    # How long the database is left alone after it did not answer.
+    DB_RETRY_SECONDS = 5.0
+    # Changes of v.c.charging held per vehicle while they cannot be written.
+    MAX_PENDING_EDGES = 16
+
     def __init__(self):
         self.active_sessions: Dict[str, ActiveChargeSession] = {}
-        self.vehicle_charge_logging_cache: Dict[str, tuple[int, bool]] = {}
+        # vehicle_id -> (row id, charge logging on, monotonic time read).
+        self.vehicle_charge_logging_cache: Dict[str, tuple[int, bool, float]] = {}
+        # vehicle_id -> changes of v.c.charging not acted on yet; no key when none.
+        self._edges: Dict[str, List[_ChargeEdge]] = {}
+        self._db_retry_at = 0.0
         # vehicle_id -> monotonic timestamp of the last session end, for the gap check.
         self._last_session_end: Dict[str, float] = {}
         # vehicle_id -> `v.c.charging` as last sent. Only a vehicle never heard since the
@@ -89,71 +109,158 @@ class ChargeManager:
         if metric_name not in RELEVANT_CHARGE_METRICS:
             return
 
-        logger.debug(f"ChargeManager processing metric '{metric_name}={value}' for '{vehicle_id}'")
-
         with self._lock:
-            previously_charging = None
+            session = self.active_sessions.get(vehicle_id)
             if metric_name == 'v.c.charging':
-                previously_charging = self._seen_charging.get(vehicle_id)
-                self._seen_charging[vehicle_id] = bool(value and value.lower() in ['yes', 'true', '1'])
+                self._note_edge(vehicle_id, value, timestamp, retained, session)
+            if not retained:
+                self._heard_live(vehicle_id, timestamp)
+            if session is not None and vehicle_id not in self._edges:
+                # Before anything that needs the database: the counter runs on while it is away.
+                self._note_activity(vehicle_id, session, timestamp, retained)
+            if time.monotonic() < self._db_retry_at:
+                return
             db = SessionLocal()
             try:
-                vehicle_cache_entry = self.vehicle_charge_logging_cache.get(vehicle_id)
-                if vehicle_cache_entry is None:
-                    vehicle = vehicle_crud.get_vehicle_by_vehicle_id(db, vehicle_id)
-                    if not vehicle:
-                        return
-
-                    vehicle_cache_entry = (vehicle.id, vehicle.enable_charge_logging)
-                    self.vehicle_charge_logging_cache[vehicle_id] = vehicle_cache_entry
-                else:
-                    vehicle = None
-
-                vehicle_db_id, enable_charge_logging = vehicle_cache_entry
-                if not enable_charge_logging:
+                vehicle_db_id = self._recording_vehicle(db, vehicle_id)
+                if vehicle_db_id is None:
+                    self._stop_recording(db, vehicle_id)
                     return
-
-                if metric_name == 'v.c.charging':
-                    is_charging = value and value.lower() in ['yes', 'true', '1']
-                    session = self.active_sessions.get(vehicle_id)
-
-                    if is_charging and not session:
-                        # Debounce session creation.
-                        #
-                        # Every flip of v.c.charging used to create a ChargeLog row plus
-                        # points immediately, with no minimum duration, no rate limit and
-                        # no per-vehicle ceiling — so alternating yes/no grew the table
-                        # without bound. A real charge start is also not something that
-                        # happens twice a minute, so refusing to open a new session
-                        # straight after the last one closed costs nothing real.
-                        last_end = self._last_session_end.get(vehicle_id)
-                        if last_end is not None and (time.monotonic() - last_end) < self.MIN_SESSION_GAP_SECONDS:
-                            logger.debug(
-                                f"Ignoring charge start for {vehicle_id}: previous session "
-                                f"ended less than {self.MIN_SESSION_GAP_SECONDS}s ago."
-                            )
-                            return
-                        if vehicle is None:
-                            vehicle = vehicle_crud.get_vehicle_by_id(db, vehicle_db_id)
-                            if not vehicle:
-                                self.vehicle_charge_logging_cache.pop(vehicle_id, None)
-                                return
-                        # Retained or live: a vehicle heard not charging has ended the row's charge.
-                        self._start_charge_session(
-                            db, vehicle, timestamp, retained,
-                            may_adopt=previously_charging is not False)
-                    elif not is_charging and session:
-                        self._end_charge_session(
-                            db, vehicle_id, self._end_time(session, timestamp, retained))
-                    elif not is_charging and previously_charging is not False:
-                        # Not charging and nothing held: close a row a restart left open.
-                        self._close_unheld_rows(db, vehicle_db_id)
-
-                session = self.active_sessions.get(vehicle_id)
-                if session:
+                self._apply_edges(db, vehicle_id, vehicle_db_id)
+                if vehicle_id not in self._edges:
                     self._update_active_session(db, vehicle_id, timestamp, retained)
+            except Exception as e:
+                db.rollback()
+                if not is_db_unavailable(e):
+                    raise
+                # What was not written is held and goes out with the vehicle's next message. The
+                # database is left alone for a moment, as each attempt blocks the MQTT thread.
+                self._db_retry_at = time.monotonic() + self.DB_RETRY_SECONDS
+                log_db_unavailable(logger, "charge log", e)
             finally:
                 db.close()
+
+    def _note_edge(self, vehicle_id: str, value, timestamp: datetime.datetime, retained: bool,
+                   session: Optional[ActiveChargeSession]):
+        """Queue what `v.c.charging` says, with the readings as they are now. The module
+        says it once, so it waits here for an unreachable database."""
+        charging = bool(value and value.lower() in ('yes', 'true', '1'))
+        previously = self._seen_charging.get(vehicle_id)
+        self._seen_charging[vehicle_id] = charging
+        edges = self._edges.get(vehicle_id)
+        if edges:
+            if edges[-1].charging == charging:
+                return
+        elif session is not None if charging else (session is None and previously is False):
+            return  # nothing would change
+        edges = self._edges.setdefault(vehicle_id, [])
+        edges.append(_ChargeEdge(charging, timestamp, retained, previously,
+                                 metrics_manager.get_metrics_for_vehicle(vehicle_id) or {}))
+        if len(edges) > self.MAX_PENDING_EDGES:
+            # In pairs, so that starts and ends still alternate.
+            del edges[:2]
+
+    def _heard_live(self, vehicle_id: str, timestamp: datetime.datetime):
+        """A live message confirms a start known only from a retained "yes"; the charge
+        starts here, not at the arrival of the retained value."""
+        edges = self._edges.get(vehicle_id)
+        if edges and edges[-1].charging and edges[-1].retained:
+            edges[-1] = edges[-1]._replace(
+                timestamp=timestamp, retained=False,
+                metrics=metrics_manager.get_metrics_for_vehicle(vehicle_id) or {})
+
+    def _apply_edges(self, db: Session, vehicle_id: str, vehicle_db_id: int):
+        """Act on the queued edges in order. One leaves the queue once it is done, or
+        failed for a reason a retry would not change; applying one twice is harmless.
+        A retained start with no row to resume stays until the vehicle is heard live
+        (`_heard_live`); an end that comes first drops it."""
+        edges = self._edges.get(vehicle_id)
+        while edges:
+            edge = edges[0]
+            following = edges[1] if len(edges) > 1 else None
+            if edge.charging and vehicle_id not in self.active_sessions:
+                # Debounce session creation. A start inside the gap waits for its end rather than
+                # being dropped, since the module does not repeat it.
+                last_end = self._last_session_end.get(vehicle_id)
+                in_gap = last_end is not None and (time.monotonic() - last_end) < self.MIN_SESSION_GAP_SECONDS
+                if in_gap and following is None:
+                    return
+                if in_gap and (following.timestamp - edge.timestamp).total_seconds() < self.MIN_SESSION_DURATION_SECONDS:
+                    del edges[:2]
+                    continue
+            try:
+                done = self._apply_edge(db, vehicle_id, vehicle_db_id, edge)
+            except Exception as e:
+                if not is_db_unavailable(e):
+                    edges.pop(0)
+                    if not edges:
+                        self._edges.pop(vehicle_id, None)
+                raise
+            if not done and following is None:
+                return
+            edges.pop(0)
+        self._edges.pop(vehicle_id, None)
+
+    def _apply_edge(self, db: Session, vehicle_id: str, vehicle_db_id: int, edge: _ChargeEdge) -> bool:
+        """Act on one edge; False for a retained start that has to wait."""
+        session = self.active_sessions.get(vehicle_id)
+        if edge.charging and not session:
+            vehicle = vehicle_crud.get_vehicle_by_id(db, vehicle_db_id)
+            if not vehicle:
+                self.vehicle_charge_logging_cache.pop(vehicle_id, None)
+                return True
+            # Retained or live: a vehicle heard not charging has ended the row's charge.
+            return self._start_charge_session(db, vehicle, edge.timestamp, edge.retained,
+                                              may_adopt=edge.previously is not False, metrics=edge.metrics)
+        if not edge.charging and session:
+            self._end_charge_session(
+                db, vehicle_id, self._end_time(session, edge.timestamp, edge.retained), edge.metrics)
+        elif not edge.charging and edge.previously is not False:
+            # Not charging and nothing held: close a row a restart left open.
+            self._close_unheld_rows(db, vehicle_db_id)
+        return True
+
+    def _recording_vehicle(self, db: Session, vehicle_id: str) -> Optional[int]:
+        """The vehicle's row id while its charge logging is on, else None. Re-read every
+        minute."""
+        cached = self.vehicle_charge_logging_cache.get(vehicle_id)
+        now = time.monotonic()
+        if cached is None or now - cached[2] >= self.ENABLED_CACHE_SECONDS:
+            try:
+                vehicle = vehicle_crud.get_vehicle_by_vehicle_id(db, vehicle_id)
+            except Exception as e:
+                if cached is None or not is_db_unavailable(e):
+                    raise
+                # Known a minute ago; the write that follows will tell.
+                return cached[0] if cached[1] else None
+            if vehicle is None:
+                self.vehicle_charge_logging_cache.pop(vehicle_id, None)
+                return None
+            cached = (vehicle.id, bool(vehicle.enable_charge_logging), now)
+            self.vehicle_charge_logging_cache[vehicle_id] = cached
+        return cached[0] if cached[1] else None
+
+    def _stop_recording(self, db: Session, vehicle_id: str):
+        """Logging was switched off, or the vehicle is gone: a running session ends
+        where it was last heard."""
+        session = self.active_sessions.get(vehicle_id)
+        if session is not None:
+            self._end_charge_session(db, vehicle_id, session.last_metric_time)
+        self._edges.pop(vehicle_id, None)
+
+    def invalidate(self, vehicle_id: str):
+        """The vehicle's settings changed (crud, after the commit)."""
+        with self._lock:
+            self.vehicle_charge_logging_cache.pop(vehicle_id, None)
+
+    def forget(self, vehicle_id: str):
+        """The vehicle was deleted or renamed."""
+        with self._lock:
+            self.active_sessions.pop(vehicle_id, None)
+            self.vehicle_charge_logging_cache.pop(vehicle_id, None)
+            self._last_session_end.pop(vehicle_id, None)
+            self._seen_charging.pop(vehicle_id, None)
+            self._edges.pop(vehicle_id, None)
 
     def is_session_active(self, charge_log_id: UUID) -> bool:
         """Whether this process is recording the session right now.
@@ -232,9 +339,16 @@ class ChargeManager:
         return False
 
     def _start_charge_session(self, db: Session, vehicle: ovms_models.Vehicle, timestamp: datetime.datetime,
-                              retained: bool = False, may_adopt: bool = True):
+                              retained: bool = False, may_adopt: bool = True,
+                              metrics: Optional[Dict[str, Any]] = None) -> bool:
+        """Resume the open row or open a new one; False if neither, for a retained start."""
         if may_adopt and self._adopt_open_session(db, vehicle, timestamp, retained):
-            return
+            return True
+        if retained:
+            # A module that went offline mid-charge leaves its "yes" on the broker for good.
+            # Only a live message can say that the vehicle is charging now.
+            logger.debug(f"Retained charging state of {vehicle.vehicle_id}: waiting for a live message.")
+            return False
         if not may_adopt:
             # Heard not charging since the start: an unheld open row has ended, never resume it.
             try:
@@ -243,10 +357,13 @@ class ChargeManager:
                 # The housekeeping pass closes it later; the charge starting now must
                 # not be lost over it — `v.c.charging` is not sent again.
                 db.rollback()
+                if is_db_unavailable(e):
+                    raise  # the start is still queued and comes back to this
                 logger.error(f"Could not close the open rows of {vehicle.vehicle_id}: {e}", exc_info=True)
         logger.info(f"Starting new charge session for vehicle {vehicle.vehicle_id}")
 
-        metrics = metrics_manager.get_metrics_for_vehicle(vehicle.vehicle_id) or {}
+        if metrics is None:
+            metrics = metrics_manager.get_metrics_for_vehicle(vehicle.vehicle_id) or {}
         start_soc = metrics.get('v.b.soc')
         start_latitude = metrics.get('v.p.latitude')
         start_longitude = metrics.get('v.p.longitude')
@@ -272,6 +389,7 @@ class ChargeManager:
         )
         logger.debug(f"Created ActiveChargeSession in memory for {vehicle.vehicle_id}: {self.active_sessions[vehicle.vehicle_id]}")
         self._save_charge_point(db, new_log.id, timestamp, metrics)
+        return True
 
     def _end_time(self, session: ActiveChargeSession, timestamp: datetime.datetime,
                   retained: bool) -> datetime.datetime:
@@ -300,13 +418,17 @@ class ChargeManager:
             if log_id not in held:
                 self._close_open_row(db, log_id)
 
-    def _end_charge_session(self, db: Session, vehicle_id: str, timestamp: datetime.datetime):
-        session = self.active_sessions.pop(vehicle_id, None)
+    def _forget_session(self, vehicle_id: str):
+        """The session's end is written: only now does it leave the memory."""
+        self.active_sessions.pop(vehicle_id, None)
+        self._last_session_end[vehicle_id] = time.monotonic()
+
+    def _end_charge_session(self, db: Session, vehicle_id: str, timestamp: datetime.datetime,
+                            metrics: Optional[Dict[str, Any]] = None):
+        session = self.active_sessions.get(vehicle_id)
         if not session:
             logger.debug(f"Attempted to end charge session for {vehicle_id}, but no active session was found.")
             return
-
-        self._last_session_end[vehicle_id] = time.monotonic()
 
         # Discard sessions too short to be a real charge. Without this, a flapping
         # v.c.charging left a trail of near-empty rows that the statistics and the
@@ -320,16 +442,27 @@ class ChargeManager:
             try:
                 crud.delete_charge_log(db, charge_log_id=session.charge_log_id)
             except Exception as e:
+                db.rollback()
+                if is_db_unavailable(e):
+                    raise
                 logger.warning(f"Could not discard short charge session {session.charge_log_id}: {e}")
+            self._forget_session(vehicle_id)
             return
 
         logger.info(f"Ending charge session for vehicle {vehicle_id}")
-        metrics = metrics_manager.get_metrics_for_vehicle(vehicle_id) or {}
+        if metrics is None:
+            metrics = metrics_manager.get_metrics_for_vehicle(vehicle_id) or {}
         end_soc = metrics.get('v.b.soc')
 
         # v.c.kwh resets on charge start and accumulates during charge
         # So the last_known_kwh IS the total energy added
         energy_added = session.last_known_kwh
+        if energy_added is None:
+            # A start written late, out of the queue: take what the counter read at the end.
+            try:
+                energy_added = float(metrics.get('v.c.kwh') or 0) or None
+            except (TypeError, ValueError):
+                pass
 
         if energy_added is not None:
             logger.debug(f"Energy added for session {session.charge_log_id}: {energy_added:.3f} kWh (from last_known_kwh)")
@@ -338,32 +471,30 @@ class ChargeManager:
 
         logger.debug(f"End session details for {vehicle_id}: timestamp={timestamp}, end_soc={end_soc}, energy_added_kwh={energy_added}")
 
-        self._save_charge_point(db, session.charge_log_id, timestamp, metrics)
-        
-        crud.update_charge_log(
-            db, charge_log_id=session.charge_log_id, end_time=timestamp, 
-            end_soc=end_soc, energy_added_kwh=energy_added
-        )
+        try:
+            self._save_charge_point(db, session.charge_log_id, timestamp, metrics)
+            crud.update_charge_log(
+                db, charge_log_id=session.charge_log_id, end_time=timestamp,
+                end_soc=end_soc, energy_added_kwh=energy_added
+            )
+        except Exception as e:
+            if not is_db_unavailable(e):
+                # Trying again would fail the same way, on every message from now on.
+                self._forget_session(vehicle_id)
+            raise
+        self._forget_session(vehicle_id)
         logger.debug(f"Removed ActiveChargeSession from memory for {vehicle_id}")
 
-    def _update_active_session(self, db: Session, vehicle_id: str, timestamp: datetime.datetime,
-                               retained: bool = False):
-        session = self.active_sessions.get(vehicle_id)
-        if not session:
-            return
-
-        # Get current metrics and update last_known_kwh if available
-        metrics = metrics_manager.get_metrics_for_vehicle(vehicle_id) or {}
-        current_kwh_str = metrics.get('v.c.kwh')
-
-        # Update last_known_kwh if we have a valid non-null value
+    def _note_activity(self, vehicle_id: str, session: ActiveChargeSession,
+                       timestamp: datetime.datetime, retained: bool):
+        """What a message tells about the running session. Memory only."""
         updated_kwh = session.last_known_kwh
+        current_kwh_str = (metrics_manager.get_metrics_for_vehicle(vehicle_id) or {}).get('v.c.kwh')
         if current_kwh_str is not None:
             try:
                 current_kwh = float(current_kwh_str)
                 if current_kwh > 0:  # Only update if positive value
                     updated_kwh = current_kwh
-                    logger.debug(f"Updated last_known_kwh for {vehicle_id}: {updated_kwh:.3f} kWh")
             except (ValueError, TypeError):
                 logger.debug(f"Could not parse v.c.kwh value '{current_kwh_str}' for {vehicle_id}")
 
@@ -373,17 +504,23 @@ class ChargeManager:
             # when the module said it. Neither the idle clock nor a point may move on it.
             self.active_sessions[vehicle_id] = session._replace(last_known_kwh=updated_kwh)
             return
-
         self.active_sessions[vehicle_id] = session._replace(
-            last_metric_time=timestamp,
-            last_known_kwh=updated_kwh,
-            heard_live=True,
-        )
-        logger.debug(f"Updated active session for {vehicle_id}: last_metric_time={timestamp}, last_known_kwh={updated_kwh}")
+            last_metric_time=timestamp, last_known_kwh=updated_kwh, heard_live=True)
+
+    def _update_active_session(self, db: Session, vehicle_id: str, timestamp: datetime.datetime,
+                               retained: bool = False):
+        session = self.active_sessions.get(vehicle_id)
+        if not session:
+            return
+        # Again for a session the edges above have only just opened or resumed.
+        self._note_activity(vehicle_id, session, timestamp, retained)
+        if retained:
+            return
 
         time_since_last_save = (timestamp - session.last_point_save_time).total_seconds()
-        if time_since_last_save >= 300 and timestamp != session.last_point_save_time:
+        if time_since_last_save >= 300:
             logger.debug(f"Saving periodic charge point for {vehicle_id} after {time_since_last_save:.0f} seconds.")
+            metrics = metrics_manager.get_metrics_for_vehicle(vehicle_id) or {}
             if not self._save_charge_point(db, session.charge_log_id, timestamp, metrics):
                 # The row is gone (deleted from the UI, or by anything else): every
                 # further point would fail the same way, so the session goes with it.
@@ -415,6 +552,18 @@ class ChargeManager:
         """
         now = datetime.datetime.now(datetime.timezone.utc)
         logger.debug("Running check for stale charge sessions...")
+        for vehicle_id in list(self._edges):
+            # A start or end still waiting whose vehicle has said nothing since.
+            with self._lock:
+                try:
+                    vehicle_db_id = self._recording_vehicle(db, vehicle_id)
+                    if vehicle_db_id is None:
+                        self._stop_recording(db, vehicle_id)
+                    else:
+                        self._apply_edges(db, vehicle_id, vehicle_db_id)
+                except Exception as e:
+                    logger.error(f"Could not record the pending charge state of {vehicle_id}: {e}", exc_info=True)
+                    db.rollback()
         with self._lock:
             stale_sessions = [
                 vehicle_id for vehicle_id, session in list(self.active_sessions.items())
@@ -428,7 +577,8 @@ class ChargeManager:
         for vehicle_id in sorted(stale_sessions):
             with self._lock:
                 session = self.active_sessions.get(vehicle_id)
-                if session is None:
+                if session is None or vehicle_id in self._edges:
+                    # An end still waiting knows when the charge ended; the next pass writes it.
                     continue
                 idle_time = (now - session.last_metric_time).total_seconds()
                 if idle_time <= settings.TIMEOUT_CHARGE_IDLE:
@@ -442,10 +592,9 @@ class ChargeManager:
                         # went offline before the restart, and all there is of the
                         # charge is what the row already holds.
                         logger.warning(f"Resumed charge session for {vehicle_id} was never heard live; closing it as an orphan.")
-                        self.active_sessions.pop(vehicle_id, None)
-                        self._last_session_end[vehicle_id] = time.monotonic()
                         if self._close_open_row(db, session.charge_log_id):
                             closed += 1
+                        self._forget_session(vehicle_id)
                 except Exception as e:
                     logger.error(f"Could not end stale charge session for {vehicle_id}: {e}", exc_info=True)
                     db.rollback()

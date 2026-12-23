@@ -78,6 +78,21 @@ import pytest as _pytest
 RouteInfo = _namedtuple("RouteInfo", "path methods name")
 
 
+@_pytest.fixture(scope="session", autouse=True)
+def _schema_known_to_alembic():
+    """Create the tables and mark them as migrated, so an app started by a test finds
+    nothing to migrate. tests/test_startup_migrations.py runs the real migrations."""
+    from alembic import command
+    from alembic.config import Config
+
+    import app.services.charge_logger.models
+    import app.services.metric_history.models  # noqa: F401
+    from app.database import Base, engine
+
+    Base.metadata.create_all(bind=engine)
+    command.stamp(Config(str(REPO_ROOT / "alembic.ini")), "head")
+
+
 @_pytest.fixture(autouse=True)
 def _clear_outbound_dns_cache():
     """The SSRF guard memoises resolution verdicts, so they outlive a test.

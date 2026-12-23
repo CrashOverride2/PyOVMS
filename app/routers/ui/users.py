@@ -2,6 +2,7 @@ from urllib.parse import quote_plus
 import logging
 
 from fastapi import APIRouter, Request, Depends, Form, HTTPException, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.orm import Session
 from typing import Optional
@@ -13,7 +14,7 @@ from app import crud
 from app.models import api as models_api
 from app.models import db as models_db
 from . import templates, get_common_template_vars, get_translator, format_validation_error
-from app.dependencies import require_admin_user_from_cookie, get_client_ip
+from app.dependencies import RowId, require_admin_user_from_cookie, get_client_ip
 from app.csrf_protection import verify_csrf_token
 from app.services.disposable_email_service import (
     disposable_email_service,
@@ -72,7 +73,7 @@ def ui_add_user_submit_route(
     password: str = Form(...),
     timezone: str = Form(...),
     is_admin: bool = Form(False),
-    is_active: bool = Form(True),
+    is_active: bool = Form(False),  # an unticked checkbox is not sent
     csrf_token: str = Form(...),
     db: Session = Depends(get_db),
     current_admin: models_db.User = Depends(require_admin_user_from_cookie),
@@ -96,7 +97,7 @@ def ui_add_user_submit_route(
     if crud.user.get_user_by_username(db, username):
         msg = quote_plus(_("Username '%(name)s' already exists.") % {"name": username})
         return RedirectResponse(url=f"{redirect_url_on_error}?error_message={msg}", status_code=status.HTTP_303_SEE_OTHER)
-    if email and crud.user.get_user_by_email(db, email):
+    if email and crud.user.is_email_registered(db, email):
         msg = quote_plus(_("Email '%(email)s' already registered.") % {"email": email})
         return RedirectResponse(url=f"{redirect_url_on_error}?error_message={msg}", status_code=status.HTTP_303_SEE_OTHER)
 
@@ -147,7 +148,7 @@ def ui_add_user_submit_route(
 
 @router.get("/{user_id}/edit", response_class=HTMLResponse, name="ui_edit_user_form")
 def ui_edit_user_form_route(
-    request: Request, user_id: int, db: Session = Depends(get_db),
+    request: Request, user_id: RowId, db: Session = Depends(get_db),
     current_admin: models_db.User = Depends(require_admin_user_from_cookie)
 ):
     _ = get_translator(request)
@@ -166,14 +167,14 @@ def ui_edit_user_form_route(
 
 @router.post("/{user_id}/edit", response_class=RedirectResponse, name="ui_edit_user_submit")
 def ui_edit_user_submit_route(
-    request: Request, user_id: int,
+    request: Request, user_id: RowId,
     username: str = Form(...),
     email: str = Form(...),
     full_name: Optional[str] = Form(None),
     password: Optional[str] = Form(None),
     timezone: str = Form(...),
     is_admin: bool = Form(False),
-    is_active: bool = Form(True),
+    is_active: bool = Form(False),  # an unticked checkbox is not sent
     csrf_token: str = Form(...),
     db: Session = Depends(get_db),
     current_admin: models_db.User = Depends(require_admin_user_from_cookie),
@@ -201,9 +202,13 @@ def ui_edit_user_submit_route(
     if username != user_db.username and crud.user.get_user_by_username(db, username):
         msg = quote_plus(_("Username '%(name)s' already exists.") % {"name": username})
         return RedirectResponse(url=f"{redirect_url_on_error}?error_message={msg}", status_code=status.HTTP_303_SEE_OTHER)
-    if email and email != user_db.email and crud.user.get_user_by_email(db, email):
+    if email and email != user_db.email and crud.user.is_email_registered(db, email, exclude_user_id=user_db.id):
         msg = quote_plus(_("Email '%(email)s' already registered.") % {"email": email})
         return RedirectResponse(url=f"{redirect_url_on_error}?error_message={msg}", status_code=status.HTTP_303_SEE_OTHER)
+
+    # Both boxes of one's own account are disabled and so not sent: absent means "unchanged".
+    if user_db.id == current_admin.id:
+        is_admin, is_active = user_db.is_admin, user_db.is_active
 
     # The invariant first — see the same check in routers/api/users.py for why it goes
     # ahead of the self-checks rather than behind them.
@@ -214,10 +219,6 @@ def ui_edit_user_submit_route(
     # vehicles cannot be promoted.
     if is_admin and not user_db.is_admin and crud.user.owns_vehicles(db, user_db.id):
         return RedirectResponse(url=f"{redirect_url_on_error}?error_message={quote_plus(_("A user who owns vehicles cannot be made an administrator."))}", status_code=status.HTTP_303_SEE_OTHER)
-
-    if user_db.id == current_admin.id:
-        if not is_active: return RedirectResponse(url=f"{redirect_url_on_error}?error_message={quote_plus(_("Admin cannot deactivate themselves."))}", status_code=status.HTTP_303_SEE_OTHER)
-        if not is_admin: return RedirectResponse(url=f"{redirect_url_on_error}?error_message={quote_plus(_("Admin cannot remove their own admin status."))}", status_code=status.HTTP_303_SEE_OTHER)
 
     update_payload = {"username": username, "email": email, "full_name": full_name, "is_admin": is_admin, "is_active": is_active, "timezone": timezone}
     if password: update_payload["password"] = password
@@ -268,7 +269,7 @@ def ui_edit_user_submit_route(
 
 @router.post("/{user_id}/delete", response_class=RedirectResponse, name="ui_delete_user")
 async def ui_delete_user_route(
-    request: Request, user_id: int,
+    request: Request, user_id: RowId,
     csrf_token: str = Form(...),
     db: Session = Depends(get_db),
     current_admin: models_db.User = Depends(require_admin_user_from_cookie),
@@ -310,7 +311,7 @@ async def ui_delete_user_route(
 
     deleted_username = user_to_delete.username
     deleted_user_id = user_to_delete.id
-    if not crud.user.delete_user(db, user_id):
+    if not await run_in_threadpool(crud.user.delete_user, db, user_id):
         return RedirectResponse(url=f"{redirect_url}?error_message={quote_plus(_("Could not delete user %(name)s. They may own vehicles or AP profiles.") % {'name': deleted_username})}", status_code=status.HTTP_303_SEE_OTHER)
 
     try:
@@ -330,7 +331,7 @@ async def ui_delete_user_route(
 
 @router.post("/{user_id}/clear-auto-delete", response_class=RedirectResponse, name="ui_clear_user_auto_delete")
 def ui_clear_user_auto_delete_route(
-    request: Request, user_id: int,
+    request: Request, user_id: RowId,
     csrf_token: str = Form(...),
     db: Session = Depends(get_db),
     current_admin: models_db.User = Depends(require_admin_user_from_cookie)

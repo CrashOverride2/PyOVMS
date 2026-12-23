@@ -60,7 +60,8 @@ def connect_args_for(database_url: str) -> dict:
     if database_url.startswith("sqlite"):
         return {"check_same_thread": False}
     if database_url.startswith("postgresql"):
-        return {"options": "-c timezone=UTC"}
+        # connect_timeout: the callers include the MQTT thread and the event loop.
+        return {"options": "-c timezone=UTC", "connect_timeout": 5}
     return {}
 
 
@@ -69,6 +70,8 @@ connect_args = connect_args_for(settings.DATABASE_URL)
 engine = create_engine(
     settings.DATABASE_URL,
     connect_args=connect_args,
+    # Statement parameters (positions, hashes, addresses) must not reach the log.
+    hide_parameters=True,
     **pool_kwargs_for(settings.DATABASE_URL),
 )
 

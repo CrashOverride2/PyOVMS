@@ -17,6 +17,7 @@ from .crypto import (
 )
 from app.security_manager import security_manager
 from app.security_events import security_event_logger, SecurityEventType
+from app.services.login_rejections import login_rejection_watch
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +122,9 @@ async def handle_authentication(conn: ClientConnection, line: str):
             if not hmac.compare_digest(expected_client_digest_bytes, received_client_digest_bytes):
                 logger.warning(f"TCP Auth fail: Client digest mismatch for {conn.vehicle_id} from {conn.addr_str}")
                 security_manager.record_failure(client_ip, 'v2tcp')
+                # Cars only: a phone with a wrong password is not the vehicle.
+                if conn.client_type == 'C':
+                    login_rejection_watch.record("v2", vehicle_id_from_client, address=client_ip)
                 security_event_logger.log_event(
                     db=db, event_type=SecurityEventType.LOGIN_FAILED,
                     ip_address=client_ip,

@@ -24,6 +24,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from app import crud
+from app.utils.db_errors import is_db_unavailable, log_db_unavailable
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 # are cached too, otherwise every message naming an unknown vehicle costs a DB query.
 _CACHE_TTL_SECONDS = 300
 _CACHE_MAX_ENTRIES = 10_000
+_RETRY_AFTER_OUTAGE_SECONDS = 10
 
 MQTT_PROTOCOLS = ('v3', 'both')
 
@@ -74,6 +76,17 @@ def _resolve(db_factory, vehicle_id: str) -> tuple[Optional[str], Optional[str]]
         vehicle_db = crud.vehicle.get_vehicle_by_vehicle_id(db, vehicle_id)
         owner = vehicle_db.owner.username if vehicle_db and vehicle_db.owner else None
         protocol = vehicle_db.protocol if vehicle_db else None
+    except Exception as e:
+        # An outage must not turn a known vehicle into an unknown one: the expired entry
+        # stands in for a while (every change removes it, see `forget`).
+        if cached is None or not is_db_unavailable(e):
+            raise
+        log_db_unavailable(logger, "vehicle owner lookup", e)
+        with _lock:
+            if generation == _generation:
+                _owner_cache[vehicle_id] = (cached[0], cached[1],
+                                            now - _CACHE_TTL_SECONDS + _RETRY_AFTER_OUTAGE_SECONDS)
+        return cached[0], cached[1]
     finally:
         db.close()
 

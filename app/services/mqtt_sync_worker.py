@@ -204,6 +204,10 @@ class MqttSyncWorker:
             return
         try:
             failed = await run_in_threadpool(self._apply, jobs)
+            with self._lock:
+                # The count is of failures in a row.
+                for job in jobs - failed:
+                    self._attempts.pop(job, None)
             if failed:
                 self._requeue(failed)
         finally:

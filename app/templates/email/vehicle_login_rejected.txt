@@ -1,0 +1,16 @@
+{{ _('Hello %(name)s,') % {'name': display_name} }}
+
+{{ _('The server has refused %(count)s logins over %(protocol)s for your vehicle %(vehicle_id)s since %(since)s and has not heard from the vehicle in that time.') % {'count': count, 'vehicle_id': vehicle_id, 'since': since, 'protocol': protocol} }}
+
+{{ _('Vehicle ID') }}: {{ vehicle_id }}
+{% if address %}{{ _('IP Address') }}: {{ address }}
+{% endif %}{{ _('Last seen') }}: {{ last_seen or _('Never') }}
+
+{% if reason == 'v2_only' %}{{ _('The vehicle is set to protocol V2 on this server, but the module connects over V3 (MQTT). Set the vehicle to V3 or to both in its settings, or switch the module to V2.') }}{% elif reason == 'username' %}{{ _('Most likely the user name in the module is wrong. For the server connection V3 (MQTT) it must be the vehicle ID, written exactly like this: %(vehicle_id)s') % {'vehicle_id': vehicle_id} }}{% else %}{{ _('Most likely the password in the module differs from the one stored on this server. Enter the server password from the settings of the vehicle on this server in the module again.') }}{% endif %}
+
+{{ _('If the vehicle is not supposed to be connected, or you do not know the address, someone else may be trying. They were refused each time, so there is nothing you need to do.') }}
+
+{{ _('You will not get this mail again for the same outage within 30 days.') }}
+
+{{ _('PyOVMS Control Server') }}
+{{ server_base_url }}

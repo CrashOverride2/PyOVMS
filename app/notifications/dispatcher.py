@@ -5,9 +5,8 @@
 import datetime
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple
 
 from app import crud
 from app.config import settings
@@ -21,12 +20,14 @@ from app.notifications.channels.unified_push import (
 )
 from app.notifications.email_queue import queue_email_notification
 from app.notifications.errors import InvalidPushTargetError
+from app.notifications.fanout import LanePool
 from app.notifications.outbound import close_all_sessions
 from app.notifications.ratelimit import rate_limiter
-from app.notifications.retry import MAX_SEND_ATTEMPTS, backoff_delay, is_transient
+from app.notifications.retry import MAX_SEND_ATTEMPTS, backoff_delay, database_backoff_delay, is_transient
 from app.notifications.scheduler import DelayedRetryScheduler
 from app.notifications.web import notify_owner_browser
 from app.utils.crypto import decrypt_data
+from app.utils.db_errors import is_db_unavailable, log_db_unavailable
 
 logger = logging.getLogger(__name__)
 
@@ -54,11 +55,23 @@ MAX_HTML_BODY_CHARS = 32_000
 # vehicles on the server instead of for the retry budget of the slowest of them.
 FANOUT_WORKERS = settings.NOTIFY_FANOUT_WORKERS
 
+# How many of them one owner may occupy.
+FANOUT_WORKERS_PER_OWNER = max(2, FANOUT_WORKERS // 8)
+
+# Channels that talk to a host the user entered have a share of their own, so a dead
+# one does not hold back the owner's phone push.
+USER_HOST_CHANNELS = frozenset({"NTFY", "UnifiedPush"})
+
+
+def _lane(owner: Hashable, channel: str) -> Hashable:
+    return (owner, channel in USER_HOST_CHANNELS)
+
+
 ALERT_ICONS = {
     'I': 'ℹ️', 'A': '⚠️', 'W': '🔔', 'E': '❌', 'F': '⚙️', 'S': '✅',
 }
 
-_pool: Optional[ThreadPoolExecutor] = None
+_pool: Optional[LanePool] = None
 _pool_lock = threading.Lock()
 _pool_shutdown = False
 
@@ -75,6 +88,8 @@ class DispatchTarget:
     kwargs: Dict[str, Any] = field(repr=False)
     subscription_id: Optional[int] = None
     device_id: Optional[str] = None
+    # The endpoint when the plan was made; re-registering updates the row in place.
+    endpoint: Optional[str] = None
     # Whether a transient failure books another attempt. False for the badge reset:
     # it is "now or never" on every channel (TTL 0), and a retry 5-60 s later could
     # arrive after a newer alert and clear that one.
@@ -91,7 +106,7 @@ class SendOutcome:
     """
     channel: str
     ok: bool
-    dead: Optional[Tuple[int, str, str]] = None
+    dead: Optional[Tuple[int, str, str, Optional[str]]] = None  # (id, device, reason, endpoint)
     retrying: bool = False
 
 
@@ -134,15 +149,9 @@ def _decrypt_optional(value: Optional[bytes]) -> Optional[str]:
         return None
 
 
-def _get_pool() -> Optional[ThreadPoolExecutor]:
-    """The fan-out pool, or None once the application is shutting down.
-
-    None is a supported answer: `_execute()` then runs the targets inline. Handing back
-    a *fresh* pool after shutdown would be the harmful option — ThreadPoolExecutor
-    threads are non-daemon and joined by an atexit hook, so a notification that arrived
-    late (a producer this shutdown has not stopped yet) would hold the process open for
-    the full retry budget of whatever host it was talking to.
-    """
+def _get_pool() -> Optional[LanePool]:
+    """The fan-out pool, or None once the application is shutting down; `_execute()` then
+    runs the targets inline. Never recreated: its threads would hold the process open."""
     global _pool
     if _pool_shutdown:
         return None
@@ -151,9 +160,7 @@ def _get_pool() -> Optional[ThreadPoolExecutor]:
             if _pool_shutdown:
                 return None
             if _pool is None:
-                _pool = ThreadPoolExecutor(
-                    max_workers=FANOUT_WORKERS, thread_name_prefix="ovms-fanout"
-                )
+                _pool = LanePool(FANOUT_WORKERS, FANOUT_WORKERS_PER_OWNER)
     return _pool
 
 
@@ -164,13 +171,20 @@ def _run_on_pool(fn: Callable[[], None]) -> None:
     anything slow here delays every other pending retry.
     """
     pool = _get_pool()
-    if pool is None:
-        logger.debug("Dispatch pool is shut down; dropping a scheduled retry.")
-        return
-    try:
-        pool.submit(fn)
-    except RuntimeError:
-        logger.debug("Dispatch pool is stopping; dropping a scheduled retry.")
+    if pool is None or not pool.submit(getattr(fn, "lane", None), fn):
+        logger.warning("Dispatch pool is stopping or full; dropping a scheduled retry.")
+
+
+def _schedule(delay: float, fn: Callable[[], None], lane: Hashable) -> bool:
+    """Run `fn` on the fan-out pool in `delay` seconds, in `lane`."""
+    fn.lane = lane  # type: ignore[attr-defined]
+    return _retry_scheduler.schedule(delay, fn)
+
+
+def fanout_stats() -> dict:
+    """For the admin diagnostics endpoint; empty before the first send."""
+    pool = _pool
+    return pool.stats() if pool is not None else {}
 
 
 # Where a failed send waits for its next attempt. Deliberately module-level and shared:
@@ -227,7 +241,7 @@ def build_dispatch_plan(
     # One more than the cap, so "there were more than we will deliver to" is still
     # visible without a second COUNT query.
     all_subs = crud.push_subscription.get_subscriptions_for_vehicle(
-        db, vehicle_db.id, limit=MAX_RECIPIENTS_PER_NOTIFICATION + 1
+        db, vehicle_db.id, limit=MAX_RECIPIENTS_PER_NOTIFICATION + 1, confirmed_only=True
     )
 
     # Cap the fan-out per notification.
@@ -264,6 +278,7 @@ def build_dispatch_plan(
             kwargs=kwargs,
             subscription_id=getattr(sub, "id", None),
             device_id=getattr(sub, "device_id", None),
+            endpoint=getattr(sub, "endpoint", None),
         ))
 
     # --- NTFY ---------------------------------------------------------------
@@ -353,7 +368,7 @@ def build_dispatch_plan(
 
 
 def _schedule_retry(target: DispatchTarget, vehicle_id: str, vehicle_id_fk: Optional[int],
-                    attempt: int, delay: float) -> bool:
+                    attempt: int, delay: float, lane: Hashable = None) -> bool:
     """Book another attempt for `target`. False when the scheduler refused it.
 
     The follow-up runs detached from the notification that produced it: the caller has
@@ -361,7 +376,7 @@ def _schedule_retry(target: DispatchTarget, vehicle_id: str, vehicle_id_fk: Opti
     including reaping a subscription that turns out to be dead on the later attempt.
     """
     def run_later() -> None:
-        outcome = _send_one(target, vehicle_id, vehicle_id_fk, attempt)
+        outcome = _send_one(target, vehicle_id, vehicle_id_fk, attempt, lane)
         if outcome.dead and vehicle_id_fk is not None:
             _reap_dead_subscriptions(vehicle_id_fk, vehicle_id, [outcome.dead])
         elif outcome.ok:
@@ -370,11 +385,12 @@ def _schedule_retry(target: DispatchTarget, vehicle_id: str, vehicle_id_fk: Opti
                 f"attempt {attempt}/{MAX_SEND_ATTEMPTS}."
             )
 
-    return _retry_scheduler.schedule(delay, run_later)
+    return _schedule(delay, run_later, _lane(lane, target.channel))
 
 
 def _send_one(target: DispatchTarget, vehicle_id: str,
-              vehicle_id_fk: Optional[int] = None, attempt: int = 1) -> SendOutcome:
+              vehicle_id_fk: Optional[int] = None, attempt: int = 1,
+              lane: Hashable = None) -> SendOutcome:
     """Execute one target. Never raises.
 
     The channels signal four different things and all four are kept: a transient
@@ -389,14 +405,14 @@ def _send_one(target: DispatchTarget, vehicle_id: str,
         if target.subscription_id is not None:
             return SendOutcome(
                 target.channel, False,
-                (target.subscription_id, target.device_id or "?", str(e)),
+                (target.subscription_id, target.device_id or "?", str(e), target.endpoint),
             )
         logger.warning(f"{target.channel}: push target for {vehicle_id} is invalid: {e}")
         return SendOutcome(target.channel, False)
     except Exception as e:
         if target.retry and is_transient(e) and attempt < MAX_SEND_ATTEMPTS:
             delay = backoff_delay(attempt)
-            if _schedule_retry(target, vehicle_id, vehicle_id_fk, attempt + 1, delay):
+            if _schedule_retry(target, vehicle_id, vehicle_id_fk, attempt + 1, delay, lane):
                 logger.warning(
                     f"{target.channel}: attempt {attempt}/{MAX_SEND_ATTEMPTS} for "
                     f"{vehicle_id} hit a transient error ({e}); retrying in {delay:.0f}s."
@@ -411,44 +427,59 @@ def _send_one(target: DispatchTarget, vehicle_id: str,
     return SendOutcome(target.channel, bool(accepted))
 
 
-def _execute(targets: List[DispatchTarget], vehicle_id: str,
-             vehicle_id_fk: Optional[int] = None) -> List[SendOutcome]:
-    """Run every target, in parallel where there is more than one.
+def _execute(targets: List[DispatchTarget], vehicle_id: str, vehicle_id_fk: Optional[int],
+             lane: Hashable, on_done: Callable[[List[SendOutcome]], None]) -> None:
+    """Send to every target in parallel; `on_done` gets the outcomes when all are in, on
+    the thread of the last send. Returns without waiting. After shutdown the sends run inline."""
+    outcomes: List[SendOutcome] = []
+    lock = threading.Lock()
 
-    Sequentially, one unreachable recipient delayed every recipient behind it by its
-    full retry budget; with twenty subscriptions that is minutes of a blocked caller
-    thread for a notification the user expects within seconds.
-    """
-    if len(targets) == 1:
-        return [_send_one(targets[0], vehicle_id, vehicle_id_fk)]
+    def record(outcome: SendOutcome) -> None:
+        with lock:
+            outcomes.append(outcome)
+            complete = len(outcomes) == len(targets)
+        if complete:
+            on_done(outcomes)
 
-    pool = _get_pool()
-    if pool is None:
-        return [_send_one(t, vehicle_id, vehicle_id_fk) for t in targets]
+    for target in targets:
+        def send(target: DispatchTarget = target) -> None:
+            record(_send_one(target, vehicle_id, vehicle_id_fk, 1, lane))
 
-    try:
-        futures = [pool.submit(_send_one, target, vehicle_id, vehicle_id_fk) for target in targets]
-    except RuntimeError:
-        # Pool already shut down (application is stopping): finish inline rather than
-        # dropping notifications that were accepted.
-        return [_send_one(t, vehicle_id, vehicle_id_fk) for t in targets]
-
-    return [future.result() for future in as_completed(futures)]  # _send_one never raises
+        pool = _get_pool()
+        if pool is None:
+            send()
+        elif not pool.submit(_lane(lane, target.channel), send):
+            if _pool_shutdown:
+                send()
+                continue
+            logger.warning(
+                f"{target.channel}: notification for {vehicle_id} dropped; too many sends "
+                f"of this owner are still waiting."
+            )
+            record(SendOutcome(target.channel, False))
 
 
 def _reap_dead_subscriptions(vehicle_id_fk: int, vehicle_id: str,
-                             dead: List[Tuple[int, str, str]]) -> None:
+                             dead: List[Tuple[int, str, str, Optional[str]]]) -> None:
     """Drop subscriptions whose target is permanently gone, in one short session."""
     db = SessionLocal()
     try:
-        for subscription_id, device_id, reason in dead:
+        for subscription_id, device_id, reason, endpoint in dead:
             try:
-                crud.push_subscription.delete_subscription(db, subscription_id, vehicle_id_fk)
+                if not crud.push_subscription.delete_subscription(
+                    db, subscription_id, vehicle_id_fk, endpoint=endpoint
+                ):
+                    logger.info(
+                        f"Push subscription of device '{device_id}' for {vehicle_id} was "
+                        f"renewed or removed meanwhile; nothing to reap."
+                    )
+                    continue
                 logger.warning(
                     f"Removed dead push subscription (device '{device_id}') "
                     f"for {vehicle_id}: {reason}"
                 )
             except Exception:
+                db.rollback()
                 logger.error(
                     f"Failed to remove dead push subscription {subscription_id} for {vehicle_id}",
                     exc_info=True,
@@ -468,18 +499,15 @@ def dispatch_notification_to_vehicle(
     fcm_data_payload: Optional[Dict[str, str]] = None,
     alert_type_char: str = 'I'
 ) -> bool:
-    """Fan one notification out. False means the rate limiter suppressed it.
+    """Fan one notification out. False means the rate limiter suppressed it, so a caller
+    with its own de-duplication state can release the slot; every other outcome is True.
 
-    The return value exists for callers that keep their own de-duplication state: a
-    message the limiter threw away was never considered, so it must not go on occupying
-    a de-duplication slot and hiding the next copy of itself. Every other outcome —
-    unknown vehicle, wrong source protocol, no targets, a channel that refused — returns
-    True, because in all of those cases re-offering the identical message would change
-    nothing.
+    `source_protocol` is 'v2' or 'v3' for what a vehicle sent, 'manual' for the owner's own
+    message through the API. The sends may outlast this call.
     """
-    # Rate limiting: prevent notification spam from misbehaving vehicle modules.
-    # Checked first, before any database work, because that is what it is shielding.
-    suppressed_after = rate_limiter.acquire(vehicle_id)
+    # Checked first, before any database work. Per protocol: a `both` vehicle says
+    # everything twice, and the discarded copy must not use up the tokens.
+    suppressed_after = rate_limiter.acquire(f"{vehicle_id}/{source_protocol}")
     if suppressed_after is not None:
         logger.info(
             f"Rate limiting: Skipping notification for vehicle {vehicle_id} "
@@ -493,6 +521,23 @@ def dispatch_notification_to_vehicle(
     message_plain = _clamp(message_plain, MAX_BODY_CHARS) or ""
     message_html = _clamp(message_html, MAX_HTML_BODY_CHARS)
 
+    _plan_and_send(
+        vehicle_id, title, message_plain, message_html, source_protocol, ntfy_priority,
+        ntfy_tags, fcm_data_payload, alert_type_char,
+        # Taken here, so a delayed dispatch still says when it happened.
+        timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    )
+    return True
+
+
+def _plan_and_send(
+    vehicle_id: str, title: str, message_plain: str, message_html: Optional[str],
+    source_protocol: str, ntfy_priority: int, ntfy_tags: Optional[List[str]],
+    fcm_data_payload: Optional[Dict[str, str]], alert_type_char: str,
+    timestamp: str, attempt: int = 1,
+) -> None:
+    """Resolve the targets, tell the browser, start the sends. An unreachable database
+    books the whole step again; nothing has gone out before the plan is complete."""
     icon = ALERT_ICONS.get((alert_type_char or 'I').upper(), 'ℹ️')
     icon_title = f"{icon} {title}"
 
@@ -501,15 +546,16 @@ def dispatch_notification_to_vehicle(
         vehicle_db = crud.vehicle.get_vehicle_by_vehicle_id(db, vehicle_id)
         if not vehicle_db:
             logger.warning(f"Cannot dispatch notifications for unknown vehicle ID: {vehicle_id}")
-            return True
+            return
 
-        if vehicle_db.protocol == 'both' and vehicle_db.notification_preference:
+        if (vehicle_db.protocol == 'both' and vehicle_db.notification_preference
+                and source_protocol != 'manual'):
             if source_protocol != vehicle_db.notification_preference:
                 logger.info(
                     f"Skipping notification for {vehicle_id} from {source_protocol} "
                     f"due to preference '{vehicle_db.notification_preference}'."
                 )
-                return True
+                return
 
         logger.info(f"Dispatching notifications for vehicle {vehicle_id}")
 
@@ -525,9 +571,7 @@ def dispatch_notification_to_vehicle(
 
         badge_count = _memoized(_next_badge_count)
 
-        # Enrich push data payload with a server-side timestamp so the app never falls back to epoch
-        notification_timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        push_data_payload = {**(fcm_data_payload or {}), "timestamp": notification_timestamp}
+        push_data_payload = {**(fcm_data_payload or {}), "timestamp": timestamp}
 
         vehicle_id_fk = vehicle_db.id
         owner_id = vehicle_db.owner_id
@@ -542,8 +586,25 @@ def dispatch_notification_to_vehicle(
             badge_count=badge_count,
         )
     except Exception as e:
-        logger.error(f"Notification dispatch for {vehicle_id} failed: {e}", exc_info=True)
-        return True
+        if not is_db_unavailable(e):
+            logger.error(f"Notification dispatch for {vehicle_id} failed: {e}", exc_info=True)
+            return
+        log_db_unavailable(logger, "notification dispatch, to be repeated", e)
+
+        def again() -> None:
+            _plan_and_send(
+                vehicle_id, title, message_plain, message_html, source_protocol,
+                ntfy_priority, ntfy_tags, fcm_data_payload, alert_type_char,
+                timestamp, attempt + 1,
+            )
+
+        delay = database_backoff_delay(attempt)
+        if not delay or not _schedule(delay, again, f"vehicle:{vehicle_id}"):
+            logger.error(
+                f"Notification for {vehicle_id} lost: the database was unreachable on "
+                f"{attempt} attempt(s). '{_one_line(title)}'"
+            )
+        return
     finally:
         # Closed before a single byte goes out: nothing below needs the session, and
         # holding one across the network I/O is what starved the connection pool.
@@ -562,15 +623,21 @@ def dispatch_notification_to_vehicle(
         alert_type_char=alert_type_char,
         source_protocol=source_protocol,
         fcm_data_payload=fcm_data_payload,
-        timestamp=notification_timestamp,
+        timestamp=timestamp,
     )
 
     if not targets:
         logger.debug(f"No notification targets configured for {vehicle_id}.")
-        return True
+        return
 
-    outcomes = _execute(targets, vehicle_id, vehicle_id_fk)
+    _execute(
+        targets, vehicle_id, vehicle_id_fk, lane=owner_id,
+        on_done=lambda outcomes: _finish_dispatch(vehicle_id, vehicle_id_fk, outcomes),
+    )
 
+
+def _finish_dispatch(vehicle_id: str, vehicle_id_fk: int, outcomes: List[SendOutcome]) -> None:
+    """The summary line and the reaping, once every target has answered."""
     # Each channel logs its own detail; this is the one line that says whether the
     # notification as a whole got out. A channel that returns False has already
     # explained itself, but silently discarding that answer meant a vehicle whose every
@@ -596,7 +663,6 @@ def dispatch_notification_to_vehicle(
     dead = [outcome.dead for outcome in outcomes if outcome.dead]
     if dead:
         _reap_dead_subscriptions(vehicle_id_fk, vehicle_id, dead)
-    return True
 
 
 # The channels that carry a badge, and therefore the ones a badge reset goes to.
@@ -658,6 +724,7 @@ def _badge_reset_plan(subs: list, exclude_device_id: Optional[str]) -> List[Disp
             kwargs=kwargs,
             subscription_id=sub.id,
             device_id=sub.device_id,
+            endpoint=sub.endpoint,
             retry=False,
         ))
     return targets
@@ -715,17 +782,21 @@ def dispatch_badge_reset(owner_id: int, exclude_device_id: Optional[str] = None)
         return 0
 
     label = f"user {owner_id}"
-    outcomes = _execute(targets, label)
-    dead_by_vehicle: Dict[int, List[Tuple[int, str, str]]] = {}
-    for outcome in outcomes:
-        if not outcome.dead:
-            continue
-        sub_id, _device, reason = outcome.dead
-        for row_id, vehicle_id_fk, device_id in rows_by_key.get(key_by_sub.get(sub_id), ()):
-            dead_by_vehicle.setdefault(vehicle_id_fk, []).append((row_id, device_id or "?", reason))
-    for vehicle_id_fk, dead in dead_by_vehicle.items():
-        _reap_dead_subscriptions(vehicle_id_fk, label, dead)
 
-    accepted = sum(1 for o in outcomes if o.ok)
-    logger.info(f"Badge reset for {label}: {accepted}/{len(outcomes)} device(s) accepted.")
+    def finish(outcomes: List[SendOutcome]) -> None:
+        dead_by_vehicle: Dict[int, List[Tuple[int, str, str, Optional[str]]]] = {}
+        for outcome in outcomes:
+            if not outcome.dead:
+                continue
+            sub_id, _device, reason, endpoint = outcome.dead
+            for row_id, vehicle_id_fk, device_id in rows_by_key.get(key_by_sub.get(sub_id), ()):
+                dead_by_vehicle.setdefault(vehicle_id_fk, []).append(
+                    (row_id, device_id or "?", reason, endpoint))
+        for vehicle_id_fk, dead in dead_by_vehicle.items():
+            _reap_dead_subscriptions(vehicle_id_fk, label, dead)
+
+        accepted = sum(1 for o in outcomes if o.ok)
+        logger.info(f"Badge reset for {label}: {accepted}/{len(outcomes)} device(s) accepted.")
+
+    _execute(targets, label, None, lane=owner_id, on_done=finish)
     return len(targets)

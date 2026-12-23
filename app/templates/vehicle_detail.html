@@ -3030,11 +3030,18 @@ function createTripsState() {
 
                 addVehicleMapBaseLayer(this.map, mapContainer);
 
-                if (initialLat !== null) { this.marker = L.marker([initialLat, initialLon]).addTo(this.map).bindPopup({{ (vehicle.vehicle_name or vehicle.vehicle_id) | tojson | safe }}); }
+                if (initialLat !== null) { this.marker = L.marker([initialLat, initialLon]).addTo(this.map).bindPopup(this.vehicleNamePopup()); }
                 // Protomaps sizes its canvas at layer-add time; a proxy or font-load reflow can
                 // settle the container after that frame. Two deferred invalidations cover both.
                 requestAnimationFrame(() => { if (this.map) this.map.invalidateSize({ pan: false }); });
                 setTimeout(() => { if (this.map) this.map.invalidateSize({ pan: false }); }, 500);
+            },
+            // A node, not the string: Leaflet renders a string popup as HTML, and the name
+            // is the owner's text, shown to an admin in support mode as well.
+            vehicleNamePopup() {
+                const popup = document.createElement('span');
+                popup.textContent = {{ (vehicle.vehicle_name or vehicle.vehicle_id) | tojson | safe }};
+                return popup;
             },
             updateMapLocation(newLat, newLon) {
                 if (!this.map || newLat === null || newLon === null || isNaN(parseFloat(newLat)) || isNaN(parseFloat(newLon))) return;
@@ -3042,7 +3049,7 @@ function createTripsState() {
                 const newZoom = this.map.getZoom() < 10 ? 13 : this.map.getZoom();
                 // Always update the marker position
                 if (this.marker) { this.marker.setLatLng(newLatLng); }
-                else { this.marker = L.marker(newLatLng).addTo(this.map).bindPopup({{ (vehicle.vehicle_name or vehicle.vehicle_id) | tojson | safe }}); }
+                else { this.marker = L.marker(newLatLng).addTo(this.map).bindPopup(this.vehicleNamePopup()); }
                 // Only pan/zoom the map when the vehicle leaves the visible area or zoom is too low.
                 // Calling setView on every WebSocket tick removes tiles from the DOM mid-render,
                 // causing Protomaps to draw to detached canvas elements that are never displayed.

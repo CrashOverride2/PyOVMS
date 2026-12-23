@@ -1,7 +1,11 @@
-from typing import Optional
+import asyncio
+from typing import Annotated, Optional
 from datetime import datetime, timezone
+from weakref import WeakKeyDictionary
 
-from fastapi import Depends, HTTPException, status, Security, Request
+import anyio
+import anyio.to_thread
+from fastapi import Depends, HTTPException, Path, status, Security, Request
 from fastapi.security.api_key import APIKeyHeader
 from sqlalchemy.orm import Session
 
@@ -15,6 +19,23 @@ from app.csrf_protection import verify_csrf_token
 import logging
 
 logger = logging.getLogger(__name__)
+
+# A row id in a URL, bounded to the Integer column.
+RowId = Annotated[int, Path(ge=1, le=2**31 - 1)]
+
+# API-key lookups at once, on threads of their own: on the shared threadpool they
+# would starve the requests that hold the database connections.
+API_KEY_LOOKUPS_AT_ONCE = 10
+_lookup_limiters: "WeakKeyDictionary[asyncio.AbstractEventLoop, anyio.CapacityLimiter]" = WeakKeyDictionary()
+
+
+def _lookup_limiter() -> anyio.CapacityLimiter:
+    """The limiter of the running loop: one belongs to the loop it is first used on."""
+    loop = asyncio.get_running_loop()
+    if loop not in _lookup_limiters:
+        _lookup_limiters[loop] = anyio.CapacityLimiter(API_KEY_LOOKUPS_AT_ONCE)
+    return _lookup_limiters[loop]
+
 
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
@@ -80,15 +101,20 @@ async def get_user_from_api_key(
 ) -> Optional[models_db.User]:
     if not api_key_value:
         return None
-    
+    # Off the event loop: a lookup, sometimes a write.
+    return await anyio.to_thread.run_sync(
+        _user_from_api_key, api_key_value, client_ip, db, limiter=_lookup_limiter())
+
+
+def _user_from_api_key(api_key_value: str, client_ip: str, db: Session) -> Optional[models_db.User]:
     if security_manager.is_blocked(client_ip):
         return None
     
     db_api_key = crud.apikey.get_api_key_by_raw_key(db, api_key_value)
 
-    # An unknown key is a guess: count it towards the brute-force limit.
+    # An unknown key is a guess: count it towards the brute-force limit, each key once.
     if not db_api_key:
-        security_manager.record_failure(client_ip, 'apikey')
+        security_manager.record_unknown_api_key(client_ip, crud.apikey._hash_api_key(api_key_value))
         return None
 
     # A key that is merely expired or deactivated is NOT evidence of guessing — the

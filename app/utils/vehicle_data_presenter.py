@@ -4,6 +4,7 @@ from app.models.protocol import TPMSMessageDataY
 from .parsing_helpers import _safe_get_from_list, _safe_int_parse, safe_format_float_str, _safe_float_parse
 from app.metrics_manager import metrics_manager
 import logging
+import math
 import re
 
 logger = logging.getLogger(__name__)
@@ -239,10 +240,16 @@ def _parse_v2_messages(db_vehicle: Optional[models_db.Vehicle]) -> Tuple[Optiona
                 tpms_parsed = {"type": "Y", "raw": db_vehicle.latest_tpms_y_msg[:120]+"...", "error": str(e), "wheels": []}
         elif db_vehicle.latest_tpms_w_msg: 
             w_payload_parts = db_vehicle.latest_tpms_w_msg.split(',')[1:]
-            psi_to_bar = lambda psi_str: round(float(psi_str) * 0.0689476, 2) if psi_str and psi_str != "N/A" else None
+            # Stored as the module sent it, so any field may be anything.
             def safe_float_temp(temp_str):
-                try: return float(temp_str)
-                except (ValueError, TypeError): return None
+                try:
+                    number = float(temp_str)
+                except (ValueError, TypeError):
+                    return None
+                return number if math.isfinite(number) else None
+            def psi_to_bar(psi_str):
+                psi = safe_float_temp(psi_str)
+                return round(psi * 0.0689476, 2) if psi is not None else None
             wheel_map_w = [
                 {"name": "FR", "p_idx": 0, "t_idx": 1}, {"name": "RR", "p_idx": 2, "t_idx": 3},
                 {"name": "FL", "p_idx": 4, "t_idx": 5}, {"name": "RL", "p_idx": 6, "t_idx": 7},

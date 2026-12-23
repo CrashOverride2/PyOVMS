@@ -25,6 +25,12 @@ from app.services.charge_logger import models as _charge_models  # noqa: F401 - 
 from app.widget_push_service import BadgeService
 
 
+@pytest.fixture(autouse=True)
+def _sends_run_inline(monkeypatch):
+    """Without a pool the sends run inside the call instead of outliving it."""
+    monkeypatch.setattr(dispatcher, "_get_pool", lambda: None)
+
+
 # ---------------------------------------------------------------------------
 # what goes over the wire
 # ---------------------------------------------------------------------------

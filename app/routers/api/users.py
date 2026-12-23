@@ -1,13 +1,14 @@
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, status, Request
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from typing import List
 
 from app import crud
 from app.models import api as models_api, db as models_db
 from app.database import get_db
-from app.dependencies import require_admin_api_user, require_active_api_user
+from app.dependencies import RowId, get_client_ip, require_admin_api_user, require_active_api_user
 from app.security import verify_password
 from app.services.disposable_email_service import (
     disposable_email_service,
@@ -59,7 +60,7 @@ def create_user_api(
     if crud.user.get_user_by_username(db, username=user_in.username):
         security_manager.record_failure(ip_addr, 'api_general')
         raise HTTPException(status_code=400, detail="Username already registered")
-    if user_in.email and crud.user.get_user_by_email(db, email=user_in.email):
+    if user_in.email and crud.user.is_email_registered(db, user_in.email):
         security_manager.record_failure(ip_addr, 'api_general')
         raise HTTPException(status_code=400, detail="Email already registered")
     try:
@@ -101,12 +102,15 @@ def create_user_api(
 
 @router.get("", response_model=List[models_api.UserInfo])
 def read_users_api(
-    skip: int = 0, limit: int = 100, db: Session = Depends(get_db)
+    # The bounds are the database's: a negative or 64-bit value was a 500.
+    skip: int = Query(0, ge=0, le=models_api.MAX_DB_INTEGER),
+    limit: int = Query(100, ge=0, le=models_api.MAX_DB_INTEGER),
+    db: Session = Depends(get_db)
 ):
     return crud.user.get_users(db, skip=skip, limit=limit)
 
 @router.get("/{user_id}", response_model=models_api.UserInfo)
-def read_user_api(user_id: int, db: Session = Depends(get_db)):
+def read_user_api(user_id: RowId, db: Session = Depends(get_db)):
     db_user = crud.user.get_user_by_id(db, user_id=user_id)
     if db_user is None:
         raise HTTPException(status_code=404, detail="User not found")
@@ -114,7 +118,7 @@ def read_user_api(user_id: int, db: Session = Depends(get_db)):
 
 @router.put("/{user_id}", response_model=models_api.UserInfo)
 def update_user_api(
-    user_id: int, user_in: models_api.UserUpdate, request: Request, db: Session = Depends(get_db),
+    user_id: RowId, user_in: models_api.UserUpdate, request: Request, db: Session = Depends(get_db),
     current_admin: models_db.User = Depends(require_admin_api_user)
 ):
     db_user = crud.user.get_user_by_id(db, user_id=user_id)
@@ -139,7 +143,8 @@ def update_user_api(
 
     if user_in.username and user_in.username != db_user.username and crud.user.get_user_by_username(db, user_in.username):
         raise HTTPException(status_code=400, detail="Username already registered by another user.")
-    if user_in.email and user_in.email != db_user.email and crud.user.get_user_by_email(db, user_in.email):
+    if user_in.email and user_in.email != db_user.email and crud.user.is_email_registered(
+            db, user_in.email, exclude_user_id=db_user.id):
         raise HTTPException(status_code=400, detail="Email already registered by another user.")
     if user_in.email and user_in.email != db_user.email:
         try:
@@ -183,7 +188,7 @@ def update_user_api(
 
 @router.delete("/{user_id}", response_model=models_api.UserInfo)
 async def delete_user_api(
-    user_id: int, request: Request, db: Session = Depends(get_db),
+    user_id: RowId, request: Request, db: Session = Depends(get_db),
     current_admin: models_db.User = Depends(require_admin_api_user)
 ):
     db_user = crud.user.get_user_by_id(db, user_id=user_id)
@@ -207,7 +212,8 @@ async def delete_user_api(
 
     deleted_user_id = db_user.id
     deleted_username = db_user.username
-    deleted_user_obj = crud.user.delete_user(db, user_id=user_id)
+    # Off the loop: the rows of every vehicle go with the account.
+    deleted_user_obj = await run_in_threadpool(crud.user.delete_user, db, user_id=user_id)
     if not deleted_user_obj:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Cannot delete user {db_user.username}. They may own associated data.")
     try:
@@ -230,8 +236,16 @@ def update_current_user_password_api(
     request: Request,
     db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_active_api_user),
+    client_ip: str = Depends(get_client_ip),
 ):
+    # An API key is not the password: same limits as the login.
+    if security_manager.is_username_blocked(current_user.username):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed attempts. Please try again later.",
+        )
     if not verify_password(password_update.current_password, current_user.hashed_password):
+        security_manager.record_failure(client_ip, 'login', username=current_user.username)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Incorrect current password")
 
     user_in_update = models_api.UserUpdate(password=password_update.new_password)

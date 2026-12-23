@@ -189,7 +189,7 @@ def test_postgresql_sessions_are_pinned_to_utc(url):
     to be UTC does not, and neither does date_trunc(), which would then cut months on
     local boundaries on PostgreSQL and on UTC boundaries on SQLite.
     """
-    assert connect_args_for(url) == {"options": "-c timezone=UTC"}
+    assert connect_args_for(url)["options"] == "-c timezone=UTC"
 
 
 def test_sqlite_still_gets_the_cross_thread_argument():

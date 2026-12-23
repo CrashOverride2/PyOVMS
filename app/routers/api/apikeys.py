@@ -7,7 +7,7 @@ from app import crud
 from app.models import api as models_api
 from app.models import db as models_db
 from app.database import get_db
-from app.dependencies import require_active_api_user
+from app.dependencies import RowId, get_client_ip, require_active_api_user
 from app.security_manager import security_manager
 
 router = APIRouter(
@@ -17,11 +17,12 @@ router = APIRouter(
 )
 
 @router.post("", response_model=models_api.ApiKeyCreateResponse, status_code=status.HTTP_201_CREATED)
-async def create_api_key_for_current_user(
+def create_api_key_for_current_user(
     request: Request,
     api_key_in: models_api.ApiKeyCreate,
     db: Session = Depends(get_db),
-    current_user: models_db.User = Depends(require_active_api_user) 
+    current_user: models_db.User = Depends(require_active_api_user),
+    client_ip: str = Depends(get_client_ip),
 ):
     """
     Create a new API key for the currently authenticated user.
@@ -39,10 +40,7 @@ async def create_api_key_for_current_user(
             expires_delta=expires_delta
         )
     except ValueError as e:
-        # Use client IP from request for rate limiting
-        from app.dependencies import get_client_ip
-        ip_addr = await get_client_ip(request)
-        security_manager.record_failure(ip_addr, 'api_general')
+        security_manager.record_failure(client_ip, 'api_general')
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     
     return models_api.ApiKeyCreateResponse(
@@ -69,7 +67,7 @@ def list_api_keys_for_current_user(
 
 @router.delete("/{api_key_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_api_key_for_current_user(
-    api_key_id: int,
+    api_key_id: RowId,
     db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_active_api_user)
 ):

@@ -15,7 +15,7 @@ from app.database import get_db
 from app.dependencies import get_client_ip
 from app.models import db as models_db
 from app.security_events import SecurityEventType, security_event_logger
-from app.security_manager import security_manager
+from app.security_manager import printable, security_manager
 from app.utils.step_up import has_recent_reauth
 from app.utils.timestamps import UtcDatetime
 from app.utils.two_factor import (
@@ -54,6 +54,13 @@ class DeviceTokenRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
     totp_code: Optional[str] = Field(None, min_length=6, max_length=6)
     device_name: str = Field(..., min_length=1, max_length=64)
+
+    @field_validator("username")
+    @classmethod
+    def make_username_storable(cls, v: str) -> str:
+        """No PostgreSQL column takes U+0000. Replaced by a character no username has, it is
+        an ordinary failed login: same answer, same time, counted."""
+        return v.replace("\x00", "\ufffd")
 
     @field_validator("device_name")
     @classmethod
@@ -164,7 +171,7 @@ def create_device_token(
     # source addresses, which the per-IP limit alone cannot see.
     if security_manager.is_username_blocked(payload.username):
         logger.warning(
-            f"Device provisioning blocked for username '{payload.username}' "
+            f"Device provisioning blocked for username '{printable(payload.username)}' "
             f"due to distributed rate limit (IP: {client_ip})"
         )
         return _error(status.HTTP_429_TOO_MANY_REQUESTS, REASON_RATE_LIMITED,

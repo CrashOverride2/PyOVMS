@@ -39,9 +39,11 @@ from app.notifications.mail.admin import (
 )
 from app.notifications.mail.user import (
     send_account_deletion_warning_email,
+    send_email_target_confirmation,
     send_password_reset_email,
     send_unused_vehicle_warning_email,
     send_vehicle_auto_deleted_email,
+    send_vehicle_login_rejected_email,
     send_verification_email,
 )
 from app.notifications.outbound import (
@@ -104,6 +106,8 @@ __all__ = [
     "send_password_reset_email",
     "send_unified_push_notification",
     "send_unused_vehicle_warning_email",
+    "send_email_target_confirmation",
+    "send_vehicle_login_rejected_email",
     "send_vehicle_auto_deleted_email",
     "send_verification_email",
     "shutdown_apns_client",

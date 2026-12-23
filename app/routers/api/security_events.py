@@ -3,8 +3,10 @@ Security Events API endpoints.
 """
 import ipaddress
 from fastapi import APIRouter, Depends, Query, HTTPException, status, Request
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.database import get_db
+from app.models.api import MAX_DB_INTEGER, NO_NUL_PATTERN
 from app.models.db import User, SecurityEvent, BlockedIP
 from app.dependencies import (
     require_admin_user_from_cookie_or_api,
@@ -143,46 +145,33 @@ def get_security_statistics(
 
     cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
 
-    events = db.query(SecurityEvent).filter(
-        SecurityEvent.created_at >= cutoff
-    ).all()
+    # Counted by the database, not by loading the rows.
+    severity_counts: Dict[str, int] = {}
+    event_type_counts: Dict[str, int] = {}
+    for event_type, severity, count in db.query(
+        SecurityEvent.event_type, SecurityEvent.severity, func.count(SecurityEvent.id)
+    ).filter(SecurityEvent.created_at >= cutoff).group_by(SecurityEvent.event_type, SecurityEvent.severity):
+        severity_counts[severity] = severity_counts.get(severity, 0) + count
+        event_type_counts[event_type] = event_type_counts.get(event_type, 0) + count
+    total_events = sum(severity_counts.values())
 
-    # Total count
-    total_events = len(events)
-
-    # Severity counts
-    severity_counts = {}
-    for event in events:
-        severity_counts[event.severity] = severity_counts.get(event.severity, 0) + 1
-
-    # Event type counts
-    event_type_counts = {}
-    for event in events:
-        event_type_counts[event.event_type] = event_type_counts.get(event.event_type, 0) + 1
-
-    # Failed logins by IP
-    failed_login_ips = {}
-    failed_login_types = ["login_failed", "totp_failed", "webauthn_failed"]
-
-    for event in events:
-        if event.event_type in failed_login_types:
-            if event.ip_address:
-                failed_login_ips[event.ip_address] = failed_login_ips.get(event.ip_address, 0) + 1
-
+    failures = func.count(SecurityEvent.id)
     failed_logins_by_ip = [
         {"ip": ip, "count": count}
-        for ip, count in sorted(failed_login_ips.items(), key=lambda x: x[1], reverse=True)
+        for ip, count in db.query(SecurityEvent.ip_address, failures).filter(
+            SecurityEvent.created_at >= cutoff,
+            SecurityEvent.event_type.in_(("login_failed", "totp_failed", "webauthn_failed")),
+            SecurityEvent.ip_address.isnot(None),
+            SecurityEvent.ip_address != "",
+        ).group_by(SecurityEvent.ip_address).order_by(failures.desc(), SecurityEvent.ip_address)
     ]
 
-    # Blocked IPs
-    blocked_events = db.query(SecurityEvent).filter(
-        SecurityEvent.event_type == "ip_blocked",
-        SecurityEvent.created_at >= cutoff
-    ).order_by(SecurityEvent.created_at.desc()).all()
-
     blocked_ips = [
-        {"ip": event.ip_address, "blocked_at": event.created_at.isoformat()}
-        for event in blocked_events
+        {"ip": ip, "blocked_at": created_at.isoformat()}
+        for ip, created_at in db.query(SecurityEvent.ip_address, SecurityEvent.created_at).filter(
+            SecurityEvent.event_type == "ip_blocked",
+            SecurityEvent.created_at >= cutoff,
+        ).order_by(SecurityEvent.created_at.desc())
     ]
 
     return SecurityStatisticsResponse(
@@ -199,9 +188,9 @@ def get_security_events(
     request: Request,
     hours: int = Query(24, ge=1, le=720),
     severity: Optional[str] = Query(None, pattern="^(info|warning|error|critical)$"),
-    event_type: Optional[str] = None,
+    event_type: Optional[str] = Query(None, max_length=50, pattern=NO_NUL_PATTERN),
     limit: int = Query(50, ge=1, le=500),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=MAX_DB_INTEGER),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin_user_from_cookie_or_api)
 ):

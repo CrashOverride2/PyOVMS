@@ -3,7 +3,7 @@ import secrets
 import time
 import logging
 from typing import Dict, List, Literal, Optional
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 import threading
 
 logger = logging.getLogger(__name__)
@@ -32,6 +32,60 @@ def _as_utc_timestamp(dt: datetime.datetime) -> float:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=datetime.timezone.utc)
     return dt.timestamp()
+
+# The width of the account-name columns.
+MAX_USERNAME_LENGTH = 50
+
+
+def printable(value: Optional[str], max_length: int = 255) -> str:
+    """Client-chosen text for a log line: cut, and with every control character and line
+    separator escaped."""
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+        for ch in (value or "")[:max_length]
+    )
+
+
+def storable(value: str) -> str:
+    """Unvalidated text before it goes into a query: no PostgreSQL column takes U+0000."""
+    return value.replace("\x00", "\ufffd")
+
+
+class _SlidingWindow:
+    """At most `limit` events per key inside `window` seconds, in memory. Thread-safe.
+    Past `max_keys` the key that has been quiet longest is dropped."""
+
+    def __init__(self, limit: int, window: float, max_keys: int = 10_000):
+        self.limit = limit
+        self.window = window
+        self._max_keys = max_keys
+        self._events: "OrderedDict[object, List[float]]" = OrderedDict()
+        self._lock = threading.Lock()
+
+    def allow(self, key: object) -> bool:
+        """Count one event for `key`; False (and not counted) once the limit is reached."""
+        now = time.time()
+        with self._lock:
+            recent = [t for t in self._events.get(key, ()) if now - t < self.window]
+            allowed = len(recent) < self.limit
+            if allowed:
+                recent.append(now)
+            self._events[key] = recent
+            self._events.move_to_end(key)
+            while len(self._events) > self._max_keys:
+                self._events.popitem(last=False)
+        return allowed
+
+    def sweep(self) -> None:
+        now = time.time()
+        with self._lock:
+            for key in [k for k, times in self._events.items() if not times or now - times[-1] >= self.window]:
+                del self._events[key]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._events.clear()
+
 
 class SecurityManager:
     """
@@ -103,6 +157,23 @@ class SecurityManager:
         }
         
         self.block_duration_minutes = 60
+
+        # The slow login limit: one address failing against one account. Must stay below the
+        # account's own threshold, so one slow guesser cannot keep the account locked. Per
+        # account, because an address may be a carrier's NAT.
+        self.slow_login_threshold = 10
+        self.slow_login_window = self._username_block_duration_minutes * 60
+        self.slow_login_block_minutes = self._username_block_duration_minutes
+
+        # Password reset requests, in a budget apart from the login: per address against
+        # spraying, per account against filling a mailbox. Past the limit no mail is sent.
+        self._reset_requests_per_ip = _SlidingWindow(limit=10, window=3600)
+        self._reset_mails_per_account = _SlidingWindow(limit=3, window=3600)
+
+        # (ip, key hash) -> when it was last seen; see record_unknown_api_key().
+        self._counted_unknown_keys: "OrderedDict[tuple, float]" = OrderedDict()
+        self.unknown_key_ttl = 3600
+        self.max_unknown_keys = 10_000
 
     # ------------------------------------------------------------------
     # Database persistence helpers (errors are non-fatal)
@@ -182,8 +253,29 @@ class SecurityManager:
             finally:
                 db.close()
         except Exception as e:
-            logger.error(f"Failed to count username failures for '{username}'/{auth_type}: {e}")
+            logger.error(f"Failed to count username failures for '{printable(username)}'/{auth_type}: {e}")
             return None
+
+    def _db_count_account_failures_from_ip(self, ip: str, username: str) -> int:
+        """Recent failed logins from one address against one account (the slow limit)."""
+        try:
+            from app.database import SessionLocal
+            from app.models.db import SecurityFailure
+            db = SessionLocal()
+            try:
+                since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+                    seconds=self.slow_login_window)
+                return db.query(SecurityFailure).filter(
+                    SecurityFailure.ip_address == ip,
+                    SecurityFailure.auth_type == "login",
+                    SecurityFailure.username == username,
+                    SecurityFailure.created_at >= since
+                ).count()
+            finally:
+                db.close()
+        except Exception as e:
+            logger.error(f"Failed to count login failures of {ip} against one account: {e}")
+            return 0
 
     def _db_persist_block(self, ip: str, unblock_at: float, auth_type: str) -> None:
         """Write or update a blocked IP record in the database."""
@@ -289,6 +381,8 @@ class SecurityManager:
     def sweep_stale_username_entries(self) -> None:
         """Remove per-IP and per-username failure/block entries that are no longer active. Call hourly."""
         now = time.time()
+        self._reset_requests_per_ip.sweep()
+        self._reset_mails_per_account.sweep()
         with self._lock:
             stale_failures = []
             for auth_type, bucket in self._username_failures.items():
@@ -319,6 +413,9 @@ class SecurityManager:
                     stale_ips.append(ip)
             for ip in stale_ips:
                 del self.failed_attempts[ip]
+
+            for entry in [k for k, at in self._counted_unknown_keys.items() if now - at >= self.unknown_key_ttl]:
+                del self._counted_unknown_keys[entry]
 
         if stale_failures or expired_blocks or stale_ips:
             logger.debug(
@@ -362,7 +459,7 @@ class SecurityManager:
         If the database cannot answer, the in-memory map is consulted instead, so a
         block already established in this process still holds.
         """
-        uname = username.lower()
+        uname = username.lower()[:MAX_USERNAME_LENGTH]
         block_window = self._username_block_duration_minutes * 60
 
         db_answered = False
@@ -383,9 +480,57 @@ class SecurityManager:
                 return False
             if time.time() >= unblock_time:
                 del self._blocked_usernames[uname]
-                logger.info(f"Username '{username}' automatically unblocked.")
+                logger.info(f"Username '{printable(uname)}' automatically unblocked.")
                 return False
             return True
+
+    def allow_password_reset_request(self, ip: str) -> bool:
+        """Whether this address may ask for another reset mail now; counts the request."""
+        return self._reset_requests_per_ip.allow(ip)
+
+    def allow_password_reset_mail(self, user_id: int) -> bool:
+        """Whether this account may be sent another reset mail now; counts the mail."""
+        return self._reset_mails_per_account.allow(user_id)
+
+    def clear_login_failures(self, username: str) -> None:
+        """Forget the failed logins held against one account, after a completed password reset.
+        The address stays accountable, and the TOTP budget stays."""
+        uname = username.lower()[:MAX_USERNAME_LENGTH]
+        with self._lock:
+            self._username_failures["login"].pop(uname, None)
+            self._blocked_usernames.pop(uname, None)
+        try:
+            from app.database import SessionLocal
+            from app.models.db import SecurityFailure
+            db = SessionLocal()
+            try:
+                db.query(SecurityFailure).filter(
+                    SecurityFailure.username == uname, SecurityFailure.auth_type == "login"
+                ).update({SecurityFailure.username: None}, synchronize_session=False)
+                db.commit()
+            finally:
+                db.close()
+        except Exception as e:
+            logger.error(f"Failed to clear login failures of '{printable(uname)}': {e}")
+
+    def record_unknown_api_key(self, ip: str, key_hash: str) -> None:
+        """Count an API key this server does not know as a guess, once per distinct key.
+
+        The same unknown key again is a client whose key was deleted, so a repeat from the
+        same address is refused but not counted for `unknown_key_ttl` seconds. The table is
+        bounded and errs towards counting.
+        """
+        entry = (ip, key_hash)
+        now = time.time()
+        with self._lock:
+            last_seen = self._counted_unknown_keys.get(entry)
+            self._counted_unknown_keys[entry] = now
+            self._counted_unknown_keys.move_to_end(entry)
+            while len(self._counted_unknown_keys) > self.max_unknown_keys:
+                self._counted_unknown_keys.popitem(last=False)
+        if last_seen is not None and now - last_seen < self.unknown_key_ttl:
+            return
+        self.record_failure(ip, "apikey")
 
     def block_ip_manually(self, ip: str, duration_minutes: int, reason: str) -> None:
         """
@@ -438,12 +583,17 @@ class SecurityManager:
         # Store the account name folded to lower case: is_username_blocked() counts
         # these rows, and it looks up the same folded form. Without this, "Admin" and
         # "admin" would be two separate budgets for one account.
-        stored_username = username.lower() if username else None
+        stored_username = username.lower()[:MAX_USERNAME_LENGTH] if username else None
 
         # 1. Record in DB and get global count (multi-worker safe)
         failure_count = self._db_record_failure(ip, auth_type, stored_username)
-        
+        account_count = (
+            self._db_count_account_failures_from_ip(ip, stored_username)
+            if auth_type == "login" and stored_username else 0
+        )
+
         block_event = None  # set to (unblock_time, failure_count) when threshold is crossed
+        block_minutes = self.block_duration_minutes
         with self._lock:
             # Mirror the failure count in-memory for this instance's view.
             # Drop timestamps that have fallen out of the sliding window first —
@@ -477,12 +627,23 @@ class SecurityManager:
                     f"due to {effective_count} failed '{auth_type}' attempts."
                 )
                 block_event = (unblock_time, effective_count)
+            elif account_count >= self.slow_login_threshold:
+                block_minutes = self.slow_login_block_minutes
+                unblock_time = now + (block_minutes * 60)
+                self.blocked_ips[ip] = unblock_time
+                self.failed_attempts.pop(ip, None)
+                logger.critical(
+                    f"IP address {ip} has been blocked for {block_minutes} minutes due to "
+                    f"{account_count} failed logins against one account in "
+                    f"{self.slow_login_window // 60} minutes."
+                )
+                block_event = (unblock_time, account_count)
 
             # Per-username distributed brute-force detection.
             # This remains in-memory as a secondary defense layer.
             uname_threshold = self._username_failure_thresholds.get(auth_type)
             if uname_threshold is not None and username:
-                uname = username.lower()
+                uname = stored_username
                 uname_window = self._username_time_windows.get(auth_type, 300)
                 bucket = self._username_failures[auth_type]
                 bucket[uname] = [t for t in bucket[uname] if now - t <= uname_window]
@@ -496,7 +657,7 @@ class SecurityManager:
                     self._blocked_usernames[uname] = uname_unblock
                     del bucket[uname]
                     logger.warning(
-                        f"Username '{username}' temporarily blocked for "
+                        f"Username '{printable(uname)}' temporarily blocked for "
                         f"{self._username_block_duration_minutes} min after {uname_count} "
                         f"distributed '{auth_type}' failures."
                     )
@@ -522,14 +683,14 @@ class SecurityManager:
             self._db_persist_block(ip, unblock_time, auth_type)
             self._log_security_event(
                 "ip_blocked", ip,
-                {"auth_type": auth_type, "failure_count": final_count, "block_duration_minutes": self.block_duration_minutes}
+                {"auth_type": auth_type, "failure_count": final_count, "block_duration_minutes": block_minutes}
             )
-            self._send_admin_notification(ip, auth_type, final_count)
+            self._send_admin_notification(ip, auth_type, final_count, block_minutes)
             return True
 
         return False
 
-    def _send_admin_notification(self, ip: str, auth_type: AuthType, failure_count: int):
+    def _send_admin_notification(self, ip: str, auth_type: AuthType, failure_count: int, block_minutes: int):
         """Send email notification to admins when an IP is blocked.
 
         Subject and bodies are *templates*, not finished strings. That distinction is
@@ -554,7 +715,7 @@ class SecurityManager:
                 "ip_address": ip,
                 "auth_type": auth_type,
                 "failure_count": failure_count,
-                "block_duration_minutes": self.block_duration_minutes,
+                "block_duration_minutes": block_minutes,
                 "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime(
                     '%Y-%m-%d %H:%M:%S UTC'
                 ),

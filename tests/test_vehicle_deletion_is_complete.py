@@ -112,7 +112,7 @@ def test_deletion_routes_abort_when_karto_fails(route_module, route):
     assert "KartoDeletionFailed" in source, f"{route} ignores a failed Karto deletion"
 
     guard = source.index("KartoDeletionFailed")
-    local_delete = source.index("crud.vehicle.delete_vehicle(")
+    local_delete = source.index("crud.vehicle.delete_vehicle")
     assert guard < local_delete, (
         f"{route} deletes the vehicle before handling a Karto failure"
     )
@@ -127,7 +127,7 @@ def test_karto_is_called_before_the_local_row_disappears():
                           (api_main, "api_delete_vehicle")):
         source = _code_only(getattr(module, route))
         karto = source.index("trigger_karto_vehicle_deletion(")
-        local = source.index("crud.vehicle.delete_vehicle(")
+        local = source.index("crud.vehicle.delete_vehicle")
         assert karto < local, f"{route} deletes locally before telling Karto"
 
 
@@ -138,10 +138,10 @@ def test_housekeeping_deletes_inside_the_guarded_block():
     """
     from app import lifespan
 
-    source = _code_only(lifespan.periodic_lifecycle_housekeeping)
+    source = _code_only(lifespan._run_lifecycle_pass)
 
     karto = source.index("trigger_karto_vehicle_deletion(")
-    local = source.index("crud.vehicle.delete_vehicle(")
+    local = source.index("crud.vehicle.delete_vehicle")
     assert karto < local
 
 
@@ -196,9 +196,10 @@ def test_housekeeping_never_skips_karto():
     """`if admin_user:` around the call is what left the trips behind."""
     from app import lifespan
 
-    source = _code_only(lifespan.periodic_lifecycle_housekeeping)
+    source = _code_only(lifespan._run_lifecycle_pass)
     assert "if admin_user" not in source
-    assert source.count("karto_deletion_actor(") == 2
+    # Once, for a vehicle: an account is only deleted while it owns none.
+    assert source.count("karto_deletion_actor(") == 1
 
 
 def test_karto_deletion_key_keeps_the_shape_karto_checks():

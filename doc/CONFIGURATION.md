@@ -123,6 +123,7 @@ V3 support is enabled by setting **both** `MQTT_PASSWD_FILE` and `MQTT_ACL_FILE`
 | `MQTT_BROKER_PORT` | MQTT broker port (non-TLS). | `1883` |
 | `MQTT_PASSWD_FILE` | Absolute path to the password file PyOVMS manages for the broker. Must be writable by the PyOVMS user. | `None` |
 | `MQTT_ACL_FILE` | Absolute path to the ACL file PyOVMS manages for the broker. Must be writable by the PyOVMS user. | `None` |
+| `MQTT_BROKER_LOG_FILE` | FlashMQ's log file, readable by the PyOVMS user. With it, a vehicle's owner is mailed when its MQTT login keeps being refused; without it, only refused V2 logins are noticed. Rotation by rename or `copytruncate` is followed. | `None` |
 | `MQTT_BACKEND_METRICS_SUB_USER` | Username for the metrics subscriber client. | `"pyovms_metrics_sub"` |
 | `MQTT_BACKEND_METRICS_SUB_PASS` | Password for the metrics subscriber. | Auto-generated |
 | `MQTT_BACKEND_NOTIFY_SUB_USER` | Username for the notification subscriber client. | `"pyovms_notify_sub"` |
@@ -292,3 +293,4 @@ profile page.
 | `LOG_FILE` | Path to the log file. Empty string disables file logging. | `"pyovms_control.log"` |
 | `DEBUG_TCP_PACKETS` | Log all V2 TCP packets in decrypted form. Very verbose — do not use in production. | `False` |
 | `LOG_HISTORY_DAYS` | Days to keep historical data (location, status) before automatic pruning. | `7` |
+| `SECURITY_EVENTS_RETENTION_DAYS` | Days to keep the security audit log. `0` keeps it for good; a limit is applied hourly, oldest events first. | `0` |

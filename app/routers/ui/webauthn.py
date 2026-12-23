@@ -5,13 +5,15 @@ from fastapi import APIRouter, Depends, Request, HTTPException, status, Form
 from fastapi.responses import RedirectResponse, JSONResponse, HTMLResponse
 from sqlalchemy.orm import Session
 from app.database import get_db
-from app.dependencies import require_current_user_from_cookie_fully_authenticated, get_client_ip
+from app.dependencies import RowId, require_current_user_from_cookie_fully_authenticated, get_client_ip
 from app.models.db import User, WebAuthnCredential
 from app.utils.webauthn_helper import WebAuthnHelper
 from app.security_events import security_event_logger, SecurityEventType, SecurityEventSeverity
 from app.security_manager import security_manager
 from app.utils.i18n_markers import N_
 from app.routers.ui import get_common_template_vars, get_translator, templates
+from app.routers.ui.auth import clear_pending_2fa, get_pending_2fa_user, set_pending_2fa
+from app.routers.ui.profile import _reissue_session_cookie
 from app.config import get_settings
 from app.csrf_protection import verify_csrf_token
 from app.utils.two_factor import SecondFactor, required_second_factor
@@ -197,7 +199,11 @@ def ui_webauthn_register_complete(
         if not current_user.webauthn_enabled:
             current_user.webauthn_enabled = True
 
-        db.commit()
+        if stored_usage_mode == '2fa':
+            # As for TOTP: a changed second factor ends every other session.
+            crud.user.increment_token_version(db, current_user)
+        else:
+            db.commit()
 
         try:
             security_event_logger.log_event(
@@ -213,7 +219,10 @@ def ui_webauthn_register_complete(
         request.session.pop('webauthn_register_user_id', None)
         request.session.pop('webauthn_register_usage_mode', None)
 
-        return JSONResponse(content={"success": True})
+        response = JSONResponse(content={"success": True})
+        if stored_usage_mode == '2fa':
+            _reissue_session_cookie(request, response, current_user)
+        return response
 
     except Exception as e:
         try:
@@ -412,7 +421,8 @@ def ui_webauthn_auth_complete(
         # disagree about what an account requires — and this fourth path never asked.
         required = required_second_factor(db, user)
         if required != SecondFactor.NONE:
-            request.session["pending_2fa_user_id"] = user.id
+            # Sets pending_2fa_user_id, tied to the account's current token_version.
+            set_pending_2fa(request, user)
             request.session.pop('webauthn_auth_challenge', None)
 
             try:
@@ -505,7 +515,7 @@ def ui_webauthn_auth_complete(
 @router.post("/webauthn/delete/{credential_id}")
 def ui_webauthn_delete(
     request: Request,
-    credential_id: int,
+    credential_id: RowId,
     csrf_token: str = Form(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_current_user_from_cookie_fully_authenticated),
@@ -533,6 +543,7 @@ def ui_webauthn_delete(
         )
 
     credential_name = credential.credential_name
+    was_second_factor = credential.usage_mode == '2fa'
 
     # Delete credential
     db.delete(credential)
@@ -546,7 +557,10 @@ def ui_webauthn_delete(
     if remaining_credentials == 0:
         current_user.webauthn_enabled = False
 
-    db.commit()
+    if was_second_factor:
+        crud.user.increment_token_version(db, current_user)  # commits; see register/complete
+    else:
+        db.commit()
 
     try:
         security_event_logger.log_event(
@@ -557,10 +571,13 @@ def ui_webauthn_delete(
     except Exception:
         pass
 
-    return RedirectResponse(
+    redirect = RedirectResponse(
         url=f"{request.url_for('ui_profile_page')}?tab=webauthn",
         status_code=status.HTTP_303_SEE_OTHER
     )
+    if was_second_factor:
+        _reissue_session_cookie(request, redirect, current_user)
+    return redirect
 
 
 # WebAuthn 2FA Routes (for Two-Factor Authentication after password login)
@@ -574,10 +591,10 @@ async def ui_webauthn_2fa_form(
     from app.dependencies import get_user_from_request_cookie
     from app.routers.ui import get_common_template_vars
 
-    pending_user_id = request.session.get("pending_2fa_user_id")
+    pending_user = get_pending_2fa_user(request, db)
     current_user = await get_user_from_request_cookie(request, db)
 
-    if not pending_user_id and not current_user:
+    if not pending_user and not current_user:
         return RedirectResponse(url=request.url_for('ui_login_form'), status_code=status.HTTP_303_SEE_OTHER)
 
     if current_user and request.session.get(f"2fa_passed_for_user_{current_user.id}"):
@@ -585,13 +602,7 @@ async def ui_webauthn_2fa_form(
 
     common_vars = get_common_template_vars(request, current_user)
 
-    user_for_display = None
-    if pending_user_id:
-        user_for_display = db.query(User).filter(User.id == pending_user_id).first()
-    elif current_user:
-        user_for_display = current_user
-
-    username_for_display = user_for_display.username if user_for_display else ""
+    username_for_display = (pending_user or current_user).username
 
     return templates.TemplateResponse(request, "login_webauthn_2fa.html", {
         **common_vars,
@@ -623,16 +634,8 @@ async def ui_webauthn_2fa_begin(
         raise e
 
     from app.dependencies import get_user_from_request_cookie
-    from app import crud
 
-    pending_user_id = request.session.get("pending_2fa_user_id")
-    current_user = await get_user_from_request_cookie(request, db)
-
-    user = None
-    if pending_user_id:
-        user = crud.user.get_user_by_id(db, user_id=pending_user_id)
-    elif current_user:
-        user = current_user
+    user = get_pending_2fa_user(request, db) or await get_user_from_request_cookie(request, db)
 
     if not user:
         raise HTTPException(
@@ -701,16 +704,14 @@ async def ui_webauthn_2fa_complete(
             detail=_("Invalid or expired authentication session")
         )
 
-    pending_user_id = request.session.get("pending_2fa_user_id")
-    current_user = await get_user_from_request_cookie(request, db)
+    user = get_pending_2fa_user(request, db) or await get_user_from_request_cookie(request, db)
 
-    user = None
-    if pending_user_id:
-        user = crud.user.get_user_by_id(db, user_id=pending_user_id)
-    elif current_user:
-        user = current_user
-
-    if not user or not user.is_active:
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_("No pending 2FA session")
+        )
+    if not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=_("User account is inactive")
@@ -760,8 +761,7 @@ async def ui_webauthn_2fa_complete(
         mark_reauthenticated(request, user.id)
 
         # Clear pending 2FA session
-        if "pending_2fa_user_id" in request.session:
-            del request.session["pending_2fa_user_id"]
+        clear_pending_2fa(request)
 
         # Regenerate session after successful 2FA to prevent session fixation
         old_session_data = dict(request.session)

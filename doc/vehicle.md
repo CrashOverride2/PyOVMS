@@ -205,7 +205,7 @@ Two kinds of targets live here:
 **Added manually** with the buttons at the bottom:
 
 - **ntfy** — an [ntfy](https://ntfy.sh/) topic URL, either the public server or your own. Optional authentication: none, Bearer token, Basic auth, or a query parameter.
-- **Email** — a plain address. Mail goes through the server's outbound queue, so the button is disabled if no SMTP server is configured globally.
+- **Email** — an address. It first receives a mail with a link and gets notifications only once that was confirmed; until then it is listed as *Not confirmed yet*, with a button to send the link again. Mail goes through the server's outbound queue, so the button is disabled if no SMTP server is configured globally.
 
 **Registered automatically** by the OVMS Connect app when it signs in — you do not add these by hand:
 

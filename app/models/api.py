@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, EmailStr, field_validator
+from pydantic import BaseModel, Field, EmailStr, field_validator, model_validator
 from typing import Optional, List, Dict, Any
 import ipaddress
 import re
@@ -6,13 +6,38 @@ import unicodedata
 from urllib.parse import urlparse
 
 from app.utils.i18n_markers import N_
+from app.utils.push_targets import has_unsafe_url_characters
 from app.utils.timestamps import UtcDatetime
+
+# The range of an Integer column; a larger value fails in the database.
+MAX_DB_INTEGER = 2**31 - 1
+
+# For query parameters that are compared with a text column; see _reject_nul().
+NO_NUL_PATTERN = r"^[^\x00]*$"
+
+
+def _reject_nul(v: Optional[str]) -> Optional[str]:
+    """U+0000 is valid JSON, but no PostgreSQL text column takes it."""
+    if isinstance(v, str) and '\x00' in v:
+        raise ValueError(N_('must not contain control characters'))
+    return v
+
+
+def _without_nulls(data: Any, fields: frozenset) -> Any:
+    """In a partial update, `null` for a column that cannot be NULL means "not sent"."""
+    if not isinstance(data, dict):
+        return data
+    return {k: v for k, v in data.items() if v is not None or k not in fields}
 
 
 def _validate_push_endpoint_url(v: Optional[str]) -> Optional[str]:
     """Reject non-https schemes and IP-literal private/loopback/reserved addresses."""
+    v = v.strip() if v else v
     if not v:
         return v
+    if has_unsafe_url_characters(v):
+        # Two parsers read two hosts out of such a URL; see has_unsafe_url_characters().
+        raise ValueError(N_('The URL contains characters that are not allowed.'))
     parsed = urlparse(v)
     if parsed.scheme != 'https':
         raise ValueError(N_('UnifiedPush endpoint must use https://'))
@@ -31,8 +56,11 @@ def _validate_push_endpoint_url(v: Optional[str]) -> Optional[str]:
 
 def _validate_ntfy_server_url(v: Optional[str]) -> Optional[str]:
     """Reject non-http/https schemes and IP-literal private/loopback/reserved addresses (SSRF prevention)."""
+    v = v.strip() if v else v
     if not v:
         return v
+    if has_unsafe_url_characters(v):
+        raise ValueError(N_('The URL contains characters that are not allowed.'))
     parsed = urlparse(v)
     if parsed.scheme not in ('http', 'https'):
         raise ValueError(N_('NTFY server URL must use http:// or https://'))
@@ -69,6 +97,8 @@ class UserBase(BaseModel):
     full_name: Optional[str] = Field(None, max_length=100)
     is_active: bool = True
 
+    _full_name_without_nul = field_validator('full_name')(_reject_nul)
+
     @field_validator('username')
     @classmethod
     def validate_username(cls, v: str) -> str:
@@ -80,8 +110,9 @@ class UserBase(BaseModel):
 class UserCreate(UserBase):
     password: str = Field(..., min_length=12, max_length=128)
     is_admin: bool = False
-    timezone: str = 'UTC'
+    timezone: str = Field('UTC', max_length=100)
 
+    _timezone_without_nul = field_validator('timezone')(_reject_nul)
     _validate_password = field_validator('password')(validate_password_strength)
 
 
@@ -94,6 +125,15 @@ class UserUpdate(BaseModel):
     password: Optional[str] = Field(None, min_length=12, max_length=128)
     timezone: Optional[str] = Field(None, max_length=100)
     unit_preference: Optional[str] = Field(None, max_length=10)
+
+    # is_active and is_admin among them: NULL would get past the last-admin check.
+    @model_validator(mode='before')
+    @classmethod
+    def null_means_not_sent(cls, data):
+        return _without_nulls(data, frozenset(
+            {'username', 'email', 'is_active', 'is_admin', 'timezone', 'unit_preference'}))
+
+    _text_without_nul = field_validator('full_name', 'timezone', 'unit_preference')(_reject_nul)
 
     @field_validator('username')
     @classmethod
@@ -186,6 +226,26 @@ class VehicleInfo(BaseModel):
 MIN_VEHICLE_PASSWORD_LENGTH = 12
 
 
+def _one_of(v: Optional[str], allowed: tuple, message: str) -> Optional[str]:
+    """`v` in the spelling the code compares with; an unknown protocol is refused."""
+    if v is None:
+        return None
+    normalized = v.strip().lower()
+    if normalized not in allowed:
+        raise ValueError(message)
+    return normalized
+
+
+def _validate_protocol(v: Optional[str]) -> Optional[str]:
+    return _one_of(v, ('v2', 'v3', 'both'), "Protocol must be 'v2', 'v3' or 'both'")
+
+
+def _validate_notification_preference(v: Optional[str]) -> Optional[str]:
+    if v is not None and not v.strip():
+        return None
+    return _one_of(v, ('v2', 'v3'), "Notification preference must be 'v2' or 'v3'")
+
+
 class VehicleCreate(BaseModel):
     vehicle_id: str = Field(..., min_length=1, max_length=32)
     vehicle_name: Optional[str] = Field(None, max_length=100)
@@ -196,9 +256,13 @@ class VehicleCreate(BaseModel):
     enable_trip_tracking: bool = False
     enable_charge_logging: bool = False
     enable_metric_history: bool = False
-    badge_count: int = 0
+    badge_count: int = Field(0, ge=0, le=MAX_DB_INTEGER)
     paranoid_token: Optional[str] = Field(None, max_length=64)
-    owner_id: Optional[int] = None
+    owner_id: Optional[int] = Field(None, ge=1, le=MAX_DB_INTEGER)
+
+    _known_protocol = field_validator('protocol')(_validate_protocol)
+    _known_preference = field_validator('notification_preference')(_validate_notification_preference)
+    _name_without_nul = field_validator('vehicle_name')(_reject_nul)
 
     @field_validator('vehicle_id', mode='before')
     @classmethod
@@ -221,8 +285,19 @@ class VehicleUpdate(BaseModel):
     enable_trip_tracking: Optional[bool] = None
     enable_charge_logging: Optional[bool] = None
     enable_metric_history: Optional[bool] = None
-    badge_count: Optional[int] = None
+    badge_count: Optional[int] = Field(None, ge=0, le=MAX_DB_INTEGER)
     paranoid_token: Optional[str] = Field(None, max_length=64, validate_default=False)
+
+    @model_validator(mode='before')
+    @classmethod
+    def null_means_not_sent(cls, data):
+        return _without_nulls(data, frozenset(
+            {'vehicle_id', 'server_password', 'protocol', 'badge_count',
+             'enable_trip_tracking', 'enable_charge_logging', 'enable_metric_history'}))
+
+    _known_protocol = field_validator('protocol')(_validate_protocol)
+    _known_preference = field_validator('notification_preference')(_validate_notification_preference)
+    _name_without_nul = field_validator('vehicle_name')(_reject_nul)
 
     @field_validator('vehicle_id', mode='before')
     @classmethod
@@ -321,13 +396,25 @@ class AutoProvisionProfileBase(BaseModel):
     @field_validator('target_vehicle_id', mode='before')
     @classmethod
     def target_vehicle_id_upper(cls, v):
-        return v.upper()
+        return v.upper() if isinstance(v, str) else v
 
 class AutoProvisionProfileCreate(AutoProvisionProfileBase):
     ap_key: str = Field(..., min_length=12, max_length=100)
     target_server_password: str = Field(..., min_length=MIN_VEHICLE_PASSWORD_LENGTH, max_length=32)
     target_module_password: Optional[str] = Field(None, max_length=32)
     encrypted_module_params_b64: Optional[str] = None
+    owner_id: Optional[int] = Field(None, ge=1, le=MAX_DB_INTEGER)
+
+    _text_without_nul = field_validator('target_vehicle_name', 'encrypted_module_params_b64', 'ap_key')(_reject_nul)
+
+    @field_validator('target_vehicle_id')
+    @classmethod
+    def target_vehicle_id_is_a_vehicle_id(cls, v: str) -> str:
+        """The V2 login creates the vehicle from this id. Not on the base class: an
+        existing profile has to stay listable."""
+        if not re.fullmatch(r"[A-Z0-9-]+", v):
+            raise ValueError(N_('Vehicle ID must only contain letters, numbers, and hyphens'))
+        return v
 
     @field_validator('ap_key', mode='before')
     @classmethod
@@ -354,12 +441,14 @@ class AutoProvisionProfileInfo(AutoProvisionProfileBase):
 # --- API Key Models ---
 class ApiKeyCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=100, description="A descriptive name for the API key.")
-    expires_in_days: Optional[int] = Field(None, ge=1, description="Number of days until the key expires. Leave null for no expiry.")
+    # At most 100 years: further out the date overflows, which was a 500.
+    expires_in_days: Optional[int] = Field(None, ge=1, le=36500, description="Number of days until the key expires. Leave null for no expiry.")
 
     @field_validator('name')
     @classmethod
     def reject_reserved_name(cls, v: str) -> str:
         """Reserved prefixes mark keys the server issues for itself and skip the quota."""
+        _reject_nul(v)
         from app.crud.apikey import is_reserved_key_name
 
         if is_reserved_key_name(v):
@@ -495,6 +584,8 @@ class PushSubscriptionInfo(BaseModel):
     )
     ntfy_server_url: Optional[str] = None
     has_auth: bool = Field(False, description="True when the ntfy target carries stored credentials.")
+    confirmed: bool = Field(
+        True, description="False for an e-mail address not confirmed yet; nothing is sent there.")
     created_at: UtcDatetime
 
     class Config:

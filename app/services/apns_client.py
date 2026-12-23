@@ -29,14 +29,9 @@ SANDBOX_HOST = "https://api.sandbox.push.apple.com"
 # often than every 20 minutes. 45 minutes sits comfortably between the two.
 TOKEN_LIFETIME_SECONDS = 45 * 60
 
-# Reasons that mean the device token will never work again — the caller should
-# drop the subscription instead of retrying.
-DEAD_TOKEN_REASONS = frozenset({
-    "BadDeviceToken",
-    "Unregistered",
-    "DeviceTokenNotForTopic",
-    "TopicDisallowed",
-})
+# Reasons that mean the device token will never work again. Only `Unregistered`: the
+# others are what every token answers under a wrong APNS_TOPIC or APNS_SERVER_MODE.
+DEAD_TOKEN_REASONS = frozenset({"Unregistered"})
 
 
 class ApnsError(Exception):
@@ -122,7 +117,7 @@ class ApnsClient:
             with self._token_lock:
                 self._token = None
             raise ApnsTransientError(f"APNs provider token rejected: {reason}")
-        if response.status_code in (429, 500, 503):
+        if response.status_code in (429, 500, 502, 503, 504):
             raise ApnsTransientError(f"APNs temporarily unavailable (HTTP {response.status_code}, {reason})")
 
         raise ApnsError(f"APNs rejected the notification (HTTP {response.status_code}, {reason})")

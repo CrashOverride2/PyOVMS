@@ -11,7 +11,7 @@ from app.models import db as models_db, api as models_api
 from app.config import settings
 from . import templates, get_common_template_vars, get_translator
 from app.dependencies import get_user_from_request_cookie, get_client_ip
-from app.security_manager import security_manager
+from app.security_manager import printable, security_manager, storable
 from app.websocket_manager import manager as websocket_manager
 from app.csrf_protection import (
     get_csrf_token,
@@ -35,8 +35,40 @@ import logging
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Web UI - Authentication"])
 
+
+# --- The session between the first and the second factor ---
+# Tied to token_version, so it ends with every other session of the account.
+
+def set_pending_2fa(request: Request, user: models_db.User) -> None:
+    request.session["pending_2fa_user_id"] = user.id
+    request.session["pending_2fa_token_version"] = user.token_version or 0
+
+
+def clear_pending_2fa(request: Request) -> None:
+    request.session.pop("pending_2fa_user_id", None)
+    request.session.pop("pending_2fa_token_version", None)
+
+
+def get_pending_2fa_user(request: Request, db: Session) -> Optional[models_db.User]:
+    """The active account whose first factor this session has passed; None (and forgotten) otherwise."""
+    user_id = request.session.get("pending_2fa_user_id")
+    if user_id is None:
+        return None
+    user = crud.user.get_user_by_id(db, user_id)
+    if (
+        user is None or not user.is_active
+        or request.session.get("pending_2fa_token_version") != (user.token_version or 0)
+    ):
+        clear_pending_2fa(request)
+        return None
+    return user
+
+
 @router.get("/login", response_class=HTMLResponse, name="ui_login_form")
 def ui_login_form_route(request: Request, current_user: Optional[models_db.User] = Depends(get_user_from_request_cookie)):
+    # A deactivated account's cookie would otherwise cause a redirect loop.
+    if current_user and not current_user.is_active:
+        current_user = None
     if current_user:
         if current_user.is_admin:
             return RedirectResponse(url=request.url_for('ui_admin_dashboard'), status_code=status.HTTP_303_SEE_OTHER)
@@ -72,12 +104,14 @@ def ui_login_submit_route(
 
     login_form_url = str(request.url_for('ui_login_form'))
 
+    username = storable(username)
+
     # Generic error message to prevent username enumeration
     generic_error = _("Invalid credentials. Please check your username and password.")
 
     # Check per-username rate limit before any DB lookup (distributed brute-force detection)
     if security_manager.is_username_blocked(username):
-        logger.warning(f"Login blocked for username '{username}' due to distributed rate limit (IP: {client_ip})")
+        logger.warning(f"Login blocked for username '{printable(username)}' due to distributed rate limit (IP: {client_ip})")
         return RedirectResponse(url=f"{login_form_url}?error_message={quote_plus(generic_error)}", status_code=status.HTTP_303_SEE_OTHER)
 
     user = crud.user.get_user_by_username(db, username=username)
@@ -137,7 +171,7 @@ def ui_login_submit_route(
         old_session_data = dict(request.session)
         request.session.clear()
         request.session.update(old_session_data)
-        request.session["pending_2fa_user_id"] = user.id
+        set_pending_2fa(request, user)
 
         # Priority: WebAuthn 2FA > TOTP. When both are registered the security key is
         # not merely preferred, it is the only one accepted (see app.utils.two_factor).
@@ -194,15 +228,15 @@ def ui_login_totp_form_route(
     current_user: Optional[models_db.User] = Depends(get_user_from_request_cookie),
     db: Session = Depends(get_db) 
 ):
-    pending_user_id = request.session.get("pending_2fa_user_id")
-    if not pending_user_id and not current_user:
+    pending_user = get_pending_2fa_user(request, db)
+    if not pending_user and not current_user:
         return RedirectResponse(url=request.url_for('ui_login_form'), status_code=status.HTTP_303_SEE_OTHER)
     
     if current_user and request.session.get(f"2fa_passed_for_user_{current_user.id}"):
         return RedirectResponse(url=request.url_for('ui_dashboard'), status_code=status.HTTP_303_SEE_OTHER)
 
     common_vars = get_common_template_vars(request, current_user)
-    username_for_display = crud.user.get_user_by_id(db, pending_user_id).username if pending_user_id else (current_user.username if current_user else "")
+    username_for_display = (pending_user or current_user).username
 
     return templates.TemplateResponse(request, "login_totp.html", {
         **common_vars, 
@@ -228,13 +262,12 @@ def ui_login_totp_submit_route(
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
-    pending_user_id = request.session.get("pending_2fa_user_id")
-    if not pending_user_id:
+    user = get_pending_2fa_user(request, db)
+    if not user:
         return RedirectResponse(url=f"{request.url_for('ui_login_form')}?error_message={quote_plus(_("Session expired. Please login again."))}", status_code=status.HTTP_303_SEE_OTHER)
 
-    user = crud.user.get_user_by_id(db, user_id=pending_user_id)
-    if not user or not user.is_active or not user.is_totp_enabled:
-        if "pending_2fa_user_id" in request.session: del request.session["pending_2fa_user_id"]
+    if not user.is_totp_enabled:
+        clear_pending_2fa(request)
         return RedirectResponse(url=f"{request.url_for('ui_login_form')}?error_message={quote_plus(_("Error with 2FA setup. Please login again."))}", status_code=status.HTTP_303_SEE_OTHER)
 
     # The stronger factor wins and switches the weaker one off. The login handler only
@@ -285,7 +318,7 @@ def ui_login_totp_submit_route(
             logger.warning(f"Security event logging failed (TOTP_FAILED): {e}")
         return RedirectResponse(url=f"{request.url_for('ui_login_totp_form')}?error_message={quote_plus(_("Invalid 2FA code. Please try again."))}", status_code=status.HTTP_303_SEE_OTHER)
 
-    del request.session["pending_2fa_user_id"]
+    clear_pending_2fa(request)
 
     old_session_data = dict(request.session)
     request.session.clear()
@@ -524,14 +557,21 @@ def ui_forgot_password_submit_route(
     # account. It used to be duplicated here as a local that nothing read; the template's
     # copy is the one that ships, and unlike this one it goes through gettext.
 
-    # Normalize email
-    email = email.strip().lower()
+    email = storable(email.strip())
 
-    # Look up user by email
-    user = crud.user.get_user_by_email(db, email=email)
+    # Counted for known and unknown addresses alike, in a budget of its own. Past the
+    # limit the page stays the same.
+    if not security_manager.allow_password_reset_request(client_ip):
+        logger.warning(f"Too many password reset requests from {client_ip}; no mail sent.")
+        return templates.TemplateResponse(request, "forgot_password_sent.html", {
+            **get_common_template_vars(request, None),
+            "page_title": N_("Check Your Email")
+        })
+
+    user = crud.user.find_user_for_password_reset(db, email)
 
     # Always show success page to prevent enumeration, but only send email if user exists
-    if user and user.is_active:
+    if user:
         # Check if user has passwordless-only WebAuthn (no password login allowed)
         _webauthn_modes = {
             row.usage_mode
@@ -547,7 +587,7 @@ def ui_forgot_password_submit_route(
         # If user has passwordless WebAuthn but no password-based 2FA, they can't use password reset
         # (their account is passwordless-only). Still show generic message.
         if has_passwordless_webauthn and not has_password_2fa:
-            logger.info(f"Password reset requested for passwordless-only account: {email}")
+            logger.info(f"Password reset requested for passwordless-only account: {printable(email)}")
             # Log the event but don't send email (passwordless accounts can't reset password)
             try:
                 security_event_logger.log_event(
@@ -561,6 +601,9 @@ def ui_forgot_password_submit_route(
                 )
             except Exception as e:
                 logger.warning(f"Security event logging failed (PASSWORD_RESET_REQUESTED): {e}")
+        elif not security_manager.allow_password_reset_mail(user.id):
+            # The token stays as it is, so the link mailed last keeps working.
+            logger.warning(f"Too many password reset mails for user {user.username}; none sent.")
         else:
             # Generate password reset token
             token = crud.user.set_password_reset_token(db, user)
@@ -593,11 +636,7 @@ def ui_forgot_password_submit_route(
                 logger.warning(f"Security event logging failed (PASSWORD_RESET_REQUESTED): {e}")
     else:
         # User doesn't exist or is inactive - log attempt but show same message
-        logger.info(f"Password reset requested for non-existent or inactive email: {email}")
-
-    # Rate-limit every reset attempt (valid user or not) against the IP so a single
-    # IP cannot spam reset emails for real accounts indefinitely.
-    security_manager.record_failure(client_ip, 'login')
+        logger.info(f"Password reset requested for non-existent or inactive email: {printable(email)}")
 
     common_vars = get_common_template_vars(request, None)
     return templates.TemplateResponse(request, "forgot_password_sent.html", {

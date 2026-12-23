@@ -22,6 +22,7 @@ from sqlalchemy.orm import sessionmaker
 from app.config import settings
 from app.database import engine
 from app.models import db as models_db
+from app.utils.db_errors import is_db_unavailable, log_db_unavailable
 from app.utils.timestamps import as_utc
 from . import models
 from .definitions import ACTIVITY_METRICS, METRICS, ZERO_NEEDS_HISTORY, parse_flag, parse_value
@@ -334,7 +335,10 @@ class MetricRecorder:
                 ):
                     nonzero.setdefault(fk, set()).add(metric)
         except Exception as e:
-            logger.error(f"Metric history: could not read the vehicles' opt-in: {e}", exc_info=True)
+            if is_db_unavailable(e):
+                log_db_unavailable(logger, "metric history", e)
+            else:
+                logger.error(f"Metric history: could not read the vehicles' opt-in: {e}", exc_info=True)
             return
         finally:
             db.close()
@@ -399,6 +403,7 @@ class MetricRecorder:
         with self._lock:
             rows, self._rows = self._rows, []
             ends, self._ends = self._ends, []
+            taken = (rows, ends, dict(self._vehicles))
         if not rows and not ends:
             return 0
         db = self._session_factory()
@@ -447,12 +452,32 @@ class MetricRecorder:
             return len(rows)
         except Exception as e:
             db.rollback()
+            if is_db_unavailable(e):
+                self._take_back(*taken)
+                log_db_unavailable(logger, "metric history", e)
+                return 0
             with self._lock:
                 self._dropped += len(rows)
             logger.error(f"Metric history: could not write {len(rows)} row(s): {e}", exc_info=True)
             return 0
         finally:
             db.close()
+
+    def _take_back(self, rows: list, ends: list, vehicles: dict) -> None:
+        """Hold a batch the database was not there for until the next flush. Rows of a
+        vehicle forgotten or switched off meanwhile stay gone."""
+        with self._lock:
+            def current(vehicle_id):
+                state = self._vehicles.get(vehicle_id)
+                return state is not None and state is vehicles.get(vehicle_id) and state.enabled is not False
+
+            self._rows = [r for r in rows if current(r.vehicle_id)] + self._rows
+            self._ends = [e for e in ends if current(e[0])] + self._ends
+            for held in (self._rows, self._ends):
+                overflow = len(held) - MAX_PENDING_ROWS
+                if overflow > 0:
+                    del held[:overflow]
+                    self._dropped += overflow
 
     def _check_identity(self, ids: set, found: dict) -> set:
         """The ids whose rows may be written: registered, and still the same vehicle row."""

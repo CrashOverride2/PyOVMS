@@ -4,8 +4,9 @@ import threading
 import time
 import datetime
 import hashlib
+import hmac
 from sqlalchemy.orm import sessionmaker
-from typing import Dict, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 from app.config import settings
 from app import notifications, crud
@@ -13,8 +14,36 @@ from app.database import engine
 from app.utils.bounded_worker import BoundedWorkerPool, OverflowPolicy
 from app.utils.data_record_blocklist import get_record_blocklist
 from app.utils import mqtt_topic_auth
+from app.utils.db_errors import is_db_unavailable, log_db_unavailable
 
 logger = logging.getLogger(__name__)
+
+# How long one job of the data worker waits for the database, attempt by attempt.
+DATABASE_RETRY_DELAYS_SECONDS = (1, 2, 5, 10, 30, 60, 60, 60, 60)
+
+
+def _persistent_client_id() -> str:
+    """The client id our broker session is kept under. Stable, to get the records queued
+    while we were down; not guessable, or another account could take the session over."""
+    suffix = hmac.new(settings.SECRET_KEY_JWT.encode(), b"mqtt-client-id:notifications", hashlib.sha256)
+    return f"pyovms_notification_subscriber-{suffix.hexdigest()[:16]}"
+
+
+# The id every release before 2.7.1 kept its session under.
+LEGACY_CLIENT_ID = "pyovms_notification_subscriber"
+
+
+def _drop_legacy_session(username: str, password: str) -> None:
+    """End the session left under the old, guessable id: a clean connect discards it."""
+    client = mqtt.Client(client_id=LEGACY_CLIENT_ID, clean_session=True)
+    client.username_pw_set(username, password)
+    client.on_connect = lambda c, userdata, flags, rc: c.disconnect()
+    try:
+        client.connect(settings.MQTT_BROKER_HOST, settings.MQTT_BROKER_PORT, 10)
+        client.loop_forever(retry_first_connection=False)
+    except (OSError, ValueError) as e:
+        logger.warning(f"The old MQTT notification session could not be ended: {e}")
+
 
 class MqttNotificationSubscriber:
     """Listens to the MQTT broker for vehicle notifications and dispatches them."""
@@ -39,6 +68,9 @@ class MqttNotificationSubscriber:
         # The caches are written from the paho thread and cleared from a dispatch worker
         # (see _forget_dedup), so they are no longer single-threaded.
         self._cache_lock = threading.Lock()
+        # Set on disconnect(): ends the data worker's waits for the database.
+        self._closing = threading.Event()
+        self._legacy_session: Optional[Tuple[str, str]] = None
 
         # Push notifications. Drops the *oldest* when saturated: the queue only backs up
         # when sends are failing, and at that point the freshest alert is the one worth
@@ -130,17 +162,25 @@ class MqttNotificationSubscriber:
         # below get queued while this service is down. The push-relevant types stay on
         # QoS 0 subscriptions, which are never queued - a reboot can therefore neither
         # duplicate nor belatedly deliver push notifications.
-        self._client = mqtt.Client(client_id="pyovms_notification_subscriber", clean_session=False)
+        self._client = mqtt.Client(client_id=_persistent_client_id(), clean_session=False)
         self._client.username_pw_set(username, password)
 
+        self._legacy_session = (username, password)
         self._client.on_connect = self._on_connect
+        self._client.on_connect_fail = self._on_connect_fail
         self._client.on_message = self._on_message
 
+        # The network thread makes the first attempt and repeats it until the broker answers.
+        self._client.reconnect_delay_set(min_delay=1, max_delay=60)
         try:
-            self._client.connect(settings.MQTT_BROKER_HOST, settings.MQTT_BROKER_PORT, 60)
-            self._client.loop_start()
-        except Exception as e:
-            logger.error(f"MQTT Notification Subscriber failed to connect: {e}", exc_info=True)
+            self._client.connect_async(settings.MQTT_BROKER_HOST, settings.MQTT_BROKER_PORT, 60)
+        except ValueError as e:
+            logger.error(f"MQTT Notification Subscriber not started, invalid broker address: {e}")
+            return
+        self._client.loop_start()
+
+    def _on_connect_fail(self, client, userdata):
+        logger.warning("MQTT Notification Subscriber cannot reach the broker; trying again.")
 
     def _on_connect(self, client, userdata, flags, rc):
         if rc == 0:
@@ -164,17 +204,27 @@ class MqttNotificationSubscriber:
             client.unsubscribe("ovms/+/+/notify/#")  # drop the legacy catch-all if persisted
             client.subscribe(topics)
             logger.info(f"Subscribed to MQTT notification topics: {[t for t, q in topics]}")
+            if self._legacy_session:
+                account, self._legacy_session = self._legacy_session, None
+                threading.Thread(target=_drop_legacy_session, args=account, daemon=True,
+                                 name="mqtt-legacy-session").start()
         else:
             logger.error(f"MQTT Notification Subscriber connection failed with code {rc}")
 
     def _on_message(self, client, userdata, msg):
+        self._handle_message(msg.topic, msg.payload, msg.retain,
+                             datetime.datetime.now(datetime.timezone.utc))
+
+    def _handle_message(self, topic: str, payload: bytes, retain: bool,
+                        received_at: datetime.datetime, deferred: bool = False) -> None:
+        """One message, on paho's network thread, or `deferred` on the data worker."""
         try:
-            parts = msg.topic.split('/')
+            parts = topic.split('/')
             if len(parts) < 5 or parts[3] != 'notify':
                 return
 
             # A retained notification is a replay; an empty payload is a deletion.
-            if msg.retain or not msg.payload:
+            if retain or not payload:
                 return
 
             topic_username = parts[1]
@@ -185,8 +235,24 @@ class MqttNotificationSubscriber:
             # topic prefix to the publishing account, so without this check any user
             # could push arbitrary alerts to another owner's devices and write
             # historical records into their vehicle.
-            if not mqtt_topic_auth.topic_owner_matches(self._SessionLocal, topic_username, vehicle_id.upper()):
+            try:
+                owned = mqtt_topic_auth.topic_owner_matches(
+                    self._SessionLocal, topic_username, vehicle_id.upper())
+            except Exception as e:
+                if deferred or not is_db_unavailable(e):
+                    raise
+                # The owner cannot be looked up now; kept until the database is back.
+                log_db_unavailable(logger, "MQTT notification, kept until it is back", e)
+                self._data_pool.submit(
+                    self._with_database, self._handle_message, topic, payload, retain,
+                    received_at, True,
+                )
                 return
+            if not owned:
+                return
+
+            # The data worker must not queue for itself: it could block on its own full queue.
+            store = self._store_now if deferred else self._store_later
 
             # 'data' notifications carry historical CSV records, never push notifications.
             # We track charge sessions and trips via our own services; debug records are saved to DB.
@@ -210,27 +276,28 @@ class MqttNotificationSubscriber:
                     try:
                         record_number = int(parts[7])
                         timediff_seconds = int(parts[8]) if len(parts) > 8 else 0
-                        message_plain = msg.payload.decode().strip()
-                    except (ValueError, IndexError, UnicodeDecodeError) as e:
-                        logger.error(f"Error parsing V3 debug data topic {msg.topic}: {e}")
+                        message_plain = self._text(payload)
+                    except (ValueError, IndexError) as e:
+                        logger.error(f"Error parsing V3 debug data topic {topic}: {e}")
                         return
                     if debug_name == 'crash':
-                        self._data_pool.submit(
+                        store(
                             self._handle_v3_crash_log,
-                            vehicle_id, record_number, timediff_seconds, message_plain,
+                            vehicle_id, record_number, timediff_seconds, message_plain, received_at,
                         )
                     else:
-                        self._data_pool.submit(
+                        store(
                             self._handle_v3_debug_data,
                             vehicle_id, debug_name, record_number, timediff_seconds, message_plain,
+                            received_at,
                         )
                 else:
                     # Generic history record: store it in the historical_data table so the
                     # vehicle detail page can present it (unless its type is blocklisted or
                     # a dedicated service consumes it, e.g. the GPS logs handled by Karto).
-                    self._data_pool.submit(
+                    store(
                         self._handle_v3_data_record,
-                        vehicle_id, list(parts), msg.payload.decode(errors='replace').strip(),
+                        vehicle_id, list(parts), self._text(payload), received_at,
                     )
                 return
 
@@ -240,7 +307,7 @@ class MqttNotificationSubscriber:
                 return
 
             # info / alert / warn / error → push dispatch
-            message_plain = msg.payload.decode().strip()
+            message_plain = self._text(payload)
             subtype = "/".join(parts[5:]) if len(parts) > 5 else "general"
 
             now = time.time()
@@ -267,7 +334,7 @@ class MqttNotificationSubscriber:
                         logger.info(
                             f"MQTT Notify: Suppressing similar notification for vehicle '{vehicle_id}' "
                             f"(type: {notification_key}, last similar notification {now - last_type_time:.1f}s ago, "
-                            f"window: {self.SIMILAR_NOTIFICATION_WINDOW_SECONDS}s). Message: '{message_plain[:80]}...'"
+                            f"window: {self.SIMILAR_NOTIFICATION_WINDOW_SECONDS}s)."
                         )
                         return
                 self._last_notification_type_cache[cache_key] = (now, notification_key)
@@ -280,7 +347,8 @@ class MqttNotificationSubscriber:
 
             title = f"OVMS {notification_type.capitalize()}: {vehicle_id} ({subtype})"
 
-            logger.info(f"MQTT Notify: Received for vehicle '{vehicle_id}'. Title: '{title}', Body: '{message_plain[:100]}...'")
+            # The length, not the text: it can be an SMS, a position or a SIM PIN.
+            logger.info(f"MQTT Notify: Received for vehicle '{vehicle_id}'. Title: '{title}', {len(message_plain)} characters.")
 
             # Dispatch off the paho network thread.
             #
@@ -313,9 +381,39 @@ class MqttNotificationSubscriber:
                 self._forget_dedup(vehicle_id)
 
         except Exception as e:
-            logger.error(f"Error processing MQTT notification message on topic {msg.topic}: {e}", exc_info=True)
+            if deferred and is_db_unavailable(e):
+                raise  # _with_database() waits and calls again
+            logger.error(f"Error processing MQTT notification message on topic {topic}: {e}", exc_info=True)
 
-    def _handle_v3_data_record(self, vehicle_id: str, topic_parts: list, payload: str):
+    @staticmethod
+    def _text(payload: bytes) -> str:
+        """The payload as text: undecodable bytes become U+FFFD, NUL is dropped."""
+        return payload.decode("utf-8", errors="replace").replace("\x00", "").strip()
+
+    def _store_later(self, handler: Callable[..., None], *args) -> None:
+        self._data_pool.submit(self._with_database, handler, *args)
+
+    @staticmethod
+    def _store_now(handler: Callable[..., None], *args) -> None:
+        handler(*args)
+
+    def _with_database(self, job: Callable[..., None], *args) -> None:
+        """Run a job of the data worker, waiting out a database that is away. The broker
+        already has our acknowledgement, so a dropped record would be gone."""
+        for delay in (*DATABASE_RETRY_DELAYS_SECONDS, None):
+            try:
+                job(*args)
+                return
+            except Exception as e:
+                if not is_db_unavailable(e):
+                    raise
+                log_db_unavailable(logger, "storing MQTT history records", e)
+                if delay is None or self._closing.wait(delay):
+                    logger.error("MQTT Notify: a message was lost, the database did not come back in time.")
+                    return
+
+    def _handle_v3_data_record(self, vehicle_id: str, topic_parts: list, payload: str,
+                               received_at: Optional[datetime.datetime] = None):
         """
         Stores a generic V3 history record in the historical_data table.
         Topic:   ovms/<user>/<vehicle>/notify/data/<subtype...>/<msg_id>/<-age_seconds>
@@ -323,6 +421,8 @@ class MqttNotificationSubscriber:
         Same convention as the V2 'h'/'H' messages; save_historical_data upserts on
         (vehicle, record_type, record_number), enforces the size and row quotas, and the
         cleanup task prunes expired records via expires_at.
+
+        The age counts from `received_at`, the arrival.
         """
         fields = payload.split(',', 3)
         if len(fields) < 3 or not fields[0]:
@@ -345,7 +445,7 @@ class MqttNotificationSubscriber:
             pass
 
         data_blob = fields[3] if len(fields) == 4 else ""
-        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        now_utc = received_at or datetime.datetime.now(datetime.timezone.utc)
         timestamp = now_utc + datetime.timedelta(seconds=timediff_seconds)
         expires_at = now_utc + datetime.timedelta(seconds=lifetime_seconds) if lifetime_seconds > 0 else None
 
@@ -372,11 +472,14 @@ class MqttNotificationSubscriber:
             )
             logger.debug(f"MQTT Notify: Stored data record '{record_type}' #{record_number} for '{vehicle_id}'.")
         except Exception as e:
+            if is_db_unavailable(e):
+                raise
             logger.error(f"Error saving V3 data record for {vehicle_id}: {e}", exc_info=True)
         finally:
             db.close()
 
-    def _handle_v3_debug_data(self, vehicle_id: str, debug_name: str, record_number: int, timediff_seconds: int, payload: str):
+    def _handle_v3_debug_data(self, vehicle_id: str, debug_name: str, record_number: int, timediff_seconds: int, payload: str,
+                              received_at: Optional[datetime.datetime] = None):
         logger.info(f"MQTT Notify: Received V3 debug data '{debug_name}' for '{vehicle_id}', record #{record_number}")
         db = self._SessionLocal()
         try:
@@ -396,7 +499,7 @@ class MqttNotificationSubscriber:
                 data_blob = payload
                 lifetime_seconds = 0
 
-            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            now_utc = received_at or datetime.datetime.now(datetime.timezone.utc)
             timestamp = now_utc + datetime.timedelta(seconds=timediff_seconds) if timediff_seconds != 0 else now_utc
             expires_at = now_utc + datetime.timedelta(seconds=lifetime_seconds) if lifetime_seconds > 0 else None
 
@@ -409,11 +512,14 @@ class MqttNotificationSubscriber:
                 expires_at=expires_at
             )
         except Exception as e:
+            if is_db_unavailable(e):
+                raise
             logger.error(f"Error saving V3 debug data for {vehicle_id}: {e}", exc_info=True)
         finally:
             db.close()
 
-    def _handle_v3_crash_log(self, vehicle_id: str, record_number: int, timediff_seconds: int, payload: str):
+    def _handle_v3_crash_log(self, vehicle_id: str, record_number: int, timediff_seconds: int, payload: str,
+                             received_at: Optional[datetime.datetime] = None):
         logger.info(f"MQTT Notify: Received V3 crash log for '{vehicle_id}', record #{record_number}")
         db = self._SessionLocal()
         try:
@@ -427,7 +533,7 @@ class MqttNotificationSubscriber:
                 lifetime_seconds = int(payload_parts[2])
                 data_blob = payload_parts[3]
                 
-                now_utc = datetime.datetime.now(datetime.timezone.utc)
+                now_utc = received_at or datetime.datetime.now(datetime.timezone.utc)
                 timestamp = now_utc + datetime.timedelta(seconds=timediff_seconds)
                 expires_at = now_utc + datetime.timedelta(seconds=lifetime_seconds) if lifetime_seconds > 0 else None
                 
@@ -458,6 +564,7 @@ class MqttNotificationSubscriber:
             self._client.loop_stop()
             self._client.disconnect()
             logger.info("MQTT Notification Subscriber disconnected.")
+        self._closing.set()
         # Let queued work finish rather than dropping it on shutdown. The history records
         # get the longer drain of the two: a lost notification is a missed alert, a lost
         # record is a hole in the vehicle's history that nothing will fill in later.

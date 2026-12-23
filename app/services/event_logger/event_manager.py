@@ -25,6 +25,7 @@ from app.config import settings
 from app.database import SessionLocal
 from app.metrics_manager import metrics_manager
 from app.crud import vehicle as vehicle_crud
+from app.utils.db_errors import is_db_unavailable, log_db_unavailable
 from app.utils.timestamps import as_utc
 from . import crud, models
 
@@ -71,6 +72,9 @@ class _VehicleState:
     seen: Dict[str, bool] = field(default_factory=dict)
     # HVAC_READINGS as last received live, with the message time.
     readings: Dict[str, Tuple[float, datetime.datetime]] = field(default_factory=dict)
+    # (message time, retained, source) of a change the database was not there for;
+    # recorded with the vehicle's next message.
+    unrecorded: Optional[Tuple[datetime.datetime, bool, str]] = None
 
 
 @dataclass
@@ -108,8 +112,12 @@ class EventManager:
     # A climate-unit reading older than this before the start is the sleeping unit's.
     HVAC_READING_MAX_AGE_SECONDS = 600.0
 
+    # How long a change that could not be written waits before it is tried again.
+    DB_RETRY_SECONDS = 5.0
+
     def __init__(self):
         self.active: Dict[str, ActiveVehicleEvent] = {}
+        self._db_retry_at = 0.0
         self._states: Dict[str, _VehicleState] = {}
         self._enabled_cache: Dict[str, Tuple[int, bool, float]] = {}
         # vehicle_id -> the last event kept; a rising edge within MIN_EVENT_GAP_SECONDS of
@@ -127,6 +135,7 @@ class EventManager:
         """Feed one metric (already stored in `metrics_manager`). A retained message
         says what the module last published, not when: it may resume an open row but
         never opens one, and it moves no clock."""
+        self._catch_up(vehicle_id)
         if metric_name not in RELEVANT_EVENT_METRICS:
             if metric_name in HVAC_READINGS and not retained:
                 with self._lock:
@@ -147,7 +156,13 @@ class EventManager:
                 state.charging = _truthy(value)
             elif metric_name in CLIMATE_METRICS or metric_name == AUX_METRIC:
                 state.seen[metric_name] = _truthy(value)
-            enabled = self._enabled(vehicle_id)
+            try:
+                enabled = self._enabled(vehicle_id)
+            except Exception as e:
+                if not is_db_unavailable(e):
+                    raise
+                self._wait_for_database(state, (timestamp, retained, 'metric'), e)
+                return
             if enabled is None:
                 self._end_disabled(vehicle_id)
                 return
@@ -175,12 +190,18 @@ class EventManager:
             if seen is not None and now - seen < self.EVENT_DEDUP_SECONDS:
                 return
             self._recent_events[key] = now
-            enabled = self._enabled(vehicle_id)
+            state = self._states.setdefault(vehicle_id, _VehicleState())
+            state.aux_from_event = event_name == EVENT_AUX_START
+            try:
+                enabled = self._enabled(vehicle_id)
+            except Exception as e:
+                if not is_db_unavailable(e):
+                    raise
+                self._wait_for_database(state, (timestamp, False, 'event'), e)
+                return
             if enabled is None:
                 self._end_disabled(vehicle_id)
                 return
-            state = self._states.setdefault(vehicle_id, _VehicleState())
-            state.aux_from_event = event_name == EVENT_AUX_START
             self._evaluate_safely(vehicle_id, enabled, timestamp, False, 'event')
 
     def _evaluate_safely(self, vehicle_id: str, vehicle_db_id: int,
@@ -196,9 +217,54 @@ class EventManager:
         except Exception as e:
             state.climate, state.aux = before
             db.rollback()
+            if is_db_unavailable(e):
+                self._wait_for_database(state, (timestamp, retained, source), e)
+                return
             logger.error(f"Vehicle event of {vehicle_id} could not be recorded: {e}", exc_info=True)
         finally:
             db.close()
+
+    def _wait_for_database(self, state: "_VehicleState", change: tuple, error: Exception):
+        """Keep a change for `_catch_up`: (time, retained, source)."""
+        state.unrecorded = change
+        self._db_retry_at = time.monotonic() + self.DB_RETRY_SECONDS
+        log_db_unavailable(logger, "vehicle event log", error)
+
+    def _catch_up(self, vehicle_id: str):
+        """Record the change a database outage kept from being written, at its own time."""
+        state = self._states.get(vehicle_id)
+        if state is None or state.unrecorded is None or time.monotonic() < self._db_retry_at:
+            return
+        with self._lock:
+            if state.unrecorded is None:
+                return
+            try:
+                enabled = self._enabled(vehicle_id)
+            except Exception as e:
+                if not is_db_unavailable(e):
+                    raise
+                # Not out of here: the caller has yet to take note of its own message.
+                self._wait_for_database(state, state.unrecorded, e)
+                return
+            (timestamp, retained, source), state.unrecorded = state.unrecorded, None
+            if enabled is not None:
+                self._evaluate_safely(vehicle_id, enabled, timestamp, retained, source)
+
+    def invalidate(self, vehicle_id: str):
+        """The vehicle's settings changed (crud, after the commit)."""
+        with self._lock:
+            # Asked again, but kept as the answer for a database that is away.
+            cached = self._enabled_cache.get(vehicle_id)
+            if cached is not None:
+                self._enabled_cache[vehicle_id] = (cached[0], cached[1], float('-inf'))
+
+    def forget(self, vehicle_id: str):
+        """The vehicle was deleted or renamed."""
+        with self._lock:
+            for held in (self.active, self._states, self._enabled_cache, self._last_closed):
+                held.pop(vehicle_id, None)
+            for key in [k for k in self._recent_events if k[0] == vehicle_id]:
+                del self._recent_events[key]
 
     def _end_disabled(self, vehicle_id: str):
         """Charge logging was switched off (or the vehicle is gone) while an event
@@ -212,6 +278,9 @@ class EventManager:
             self._end(db, vehicle_id, active.last_activity)
         except Exception as e:
             db.rollback()
+            if is_db_unavailable(e):
+                log_db_unavailable(logger, "vehicle event log", e)
+                return  # still held; the next message ends it
             self.active.pop(vehicle_id, None)
             logger.error(f"Could not end vehicle event of {vehicle_id}: {e}", exc_info=True)
         finally:
@@ -338,10 +407,12 @@ class EventManager:
     def _reopen(self, db: Session, vehicle_id: str, last: ActiveVehicleEvent, kind: str,
                 aux_charged: bool, source: str):
         """Hold the event that ended moments ago again, its end taken back."""
-        self._last_closed.pop(vehicle_id, None)
         if last.event_id in self._held_ids():
+            self._last_closed.pop(vehicle_id, None)
             return
-        if not crud.reopen_event(db, last.event_id):
+        reopened = crud.reopen_event(db, last.event_id)
+        self._last_closed.pop(vehicle_id, None)
+        if not reopened:
             # Deleted meanwhile (from the UI): nothing to continue, nothing to open
             # either — the next rising edge past the gap is a new event.
             return
@@ -423,7 +494,8 @@ class EventManager:
         return crud.close_open_event(db, row.id, end_time=last)
 
     def _end(self, db: Session, vehicle_id: str, timestamp: datetime.datetime):
-        active = self.active.pop(vehicle_id, None)
+        # Held until its end is written.
+        active = self.active.get(vehicle_id)
         if active is None:
             return
         end = max(as_utc(timestamp), active.start_time)
@@ -436,22 +508,31 @@ class EventManager:
                 crud.delete_event(db, active.event_id)
             except Exception as e:
                 db.rollback()
+                if is_db_unavailable(e):
+                    raise
                 logger.warning(f"Could not discard short vehicle event {active.event_id}: {e}")
+            self.active.pop(vehicle_id, None)
             return
         metrics = metrics_manager.get_metrics_for_vehicle(vehicle_id) or {}
-        crud.close_open_event(
-            db, active.event_id,
-            end_time=end,
-            last_activity=end,
-            end_soc=_float(metrics.get('v.b.soc')),
-            # Only a reading received during the event.
-            cabin_temp_end=self._fresh_reading(vehicle_id, 'v.e.cabintemp', active.start_time),
-            aux_voltage_end=_float(metrics.get('v.b.12v.voltage')),
-            aux_charged=active.aux_charged,
-            aux_energy_wh=round(active.aux_energy_wh, 1) if active.aux_energy_wh is not None else None,
-            kind=active.kind,
-            source=self._source_label(active),
-        )
+        try:
+            crud.close_open_event(
+                db, active.event_id,
+                end_time=end,
+                last_activity=end,
+                end_soc=_float(metrics.get('v.b.soc')),
+                # Only a reading received during the event.
+                cabin_temp_end=self._fresh_reading(vehicle_id, 'v.e.cabintemp', active.start_time),
+                aux_voltage_end=_float(metrics.get('v.b.12v.voltage')),
+                aux_charged=active.aux_charged,
+                aux_energy_wh=round(active.aux_energy_wh, 1) if active.aux_energy_wh is not None else None,
+                kind=active.kind,
+                source=self._source_label(active),
+            )
+        except Exception as e:
+            if not is_db_unavailable(e):
+                self.active.pop(vehicle_id, None)
+            raise
+        self.active.pop(vehicle_id, None)
         active.last_activity = end
         self._last_closed[vehicle_id] = active
         logger.info(f"Vehicle event {active.kind} ended for {vehicle_id} after {duration:.0f}s.")
@@ -470,6 +551,11 @@ class EventManager:
                     self.active.pop(vehicle_id, None)
                     return
                 active.last_activity_written = active.last_activity
+            except Exception as e:
+                db.rollback()
+                if not is_db_unavailable(e):
+                    raise
+                log_db_unavailable(logger, "vehicle event log", e)
             finally:
                 db.close()
 
@@ -547,6 +633,14 @@ class EventManager:
         db = SessionLocal()
         try:
             vehicle = vehicle_crud.get_vehicle_by_vehicle_id(db, vehicle_id)
+        except Exception as e:
+            if cached is None or not is_db_unavailable(e):
+                raise
+            # Known until a minute ago. Asked again in a moment, not on every message.
+            log_db_unavailable(logger, "vehicle event log", e)
+            self._enabled_cache[vehicle_id] = (cached[0], cached[1],
+                                               now - self.ENABLED_CACHE_SECONDS + self.DB_RETRY_SECONDS)
+            return cached[0] if cached[1] else None
         finally:
             db.close()
         if vehicle is None:

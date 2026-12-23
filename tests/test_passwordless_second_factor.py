@@ -80,7 +80,8 @@ def test_passwordless_login_hands_off_to_the_required_factor():
     source = _code_only(ui_webauthn.ui_webauthn_auth_complete)
     handoff = source[source.index("required_second_factor("):]
 
-    assert "pending_2fa_user_id" in handoff
+    # The helper stores pending_2fa_user_id together with the account's token_version.
+    assert "set_pending_2fa(request, user)" in handoff
     assert "ui_login_totp_form" in handoff
     assert "ui_webauthn_2fa_form" in handoff
 

@@ -14,7 +14,7 @@ from app.models import db as models_db
 from app.config import settings
 from . import templates, get_common_template_vars, get_translator, format_validation_error
 from app.dependencies import get_user_from_request_cookie, get_client_ip
-from app.security_manager import security_manager
+from app.security_manager import printable, security_manager, storable
 from app.services.disposable_email_service import (
     disposable_email_service,
     DisposableEmailBlocked,
@@ -65,10 +65,11 @@ def ui_register_submit_route(
         return RedirectResponse(url=f"{register_form_url}?error_message={quote_plus(_(str(e.detail)))}", status_code=status.HTTP_303_SEE_OTHER)
 
     common_vars = get_common_template_vars(request, None)
+    username, email = storable(username), storable(email)
     form_data = {"username": username, "email": email}
     
+    # A typo in the form is no failed login.
     if password != confirm_password:
-        security_manager.record_failure(client_ip, 'login')
         return templates.TemplateResponse(request, "register.html", {**common_vars, "page_title": N_("Register"), "error_message": _("Passwords do not match."), "form_data": form_data})
 
     _generic_success_response = templates.TemplateResponse(request, "register_success.html", {
@@ -80,8 +81,8 @@ def ui_register_submit_route(
     # Username/email collision check — return the same generic success page to prevent enumeration.
     # Internal logging records the real reason without exposing it to the caller.
     if crud.user.get_user_by_username(db, username):
-        security_manager.record_failure(client_ip, 'login')
-        logger.info(f"Registration rejected: username '{username}' already taken (shown generic success to caller).")
+        security_manager.record_failure(client_ip, 'api_general')
+        logger.info(f"Registration rejected: username '{printable(username)}' already taken (shown generic success to caller).")
         return _generic_success_response
 
     if not all([settings.EMAIL_HOST, settings.EMAIL_SENDER]):
@@ -91,7 +92,6 @@ def ui_register_submit_route(
     try:
         user_in = models_api.UserCreate(username=username, email=email, password=password, is_active=False)
     except ValidationError as e:
-        security_manager.record_failure(client_ip, 'login')
         error_detail = format_validation_error(_, e)
         return templates.TemplateResponse(request, "register.html", {**common_vars, "page_title": N_("Register"), "error_message": error_detail, "form_data": form_data})
 
@@ -112,8 +112,8 @@ def ui_register_submit_route(
         return templates.TemplateResponse(request, "register.html", {**common_vars, "page_title": N_("Register"), "error_message": _("Unable to validate email domain right now. Please try again later."), "form_data": form_data})
 
     # Email collision — same generic response to avoid enumeration
-    if crud.user.get_user_by_email(db, user_in.email):
-        security_manager.record_failure(client_ip, 'login')
+    if crud.user.is_email_registered(db, user_in.email):
+        security_manager.record_failure(client_ip, 'api_general')
         logger.info(f"Registration rejected: email '{email}' already registered (shown generic success to caller).")
         return _generic_success_response
 

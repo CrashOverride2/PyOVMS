@@ -39,9 +39,14 @@ def rc4_encrypt_b64(cipher: ARC4.ARC4Cipher, data: str) -> str:
     return base64.b64encode(encrypted_bytes).decode('utf-8').strip()
 
 def rc4_decrypt_b64(cipher: ARC4.ARC4Cipher, b64_data: str) -> str:
-    """Base64 decodes data and decrypts it with the given RC4 cipher."""
+    """Base64 decodes data and decrypts it with the given RC4 cipher.
+
+    A frame that decrypted to `MP-0 …` decrypted correctly, whatever bytes follow: a
+    module puts raw bytes into its text fields. They become U+FFFD; NUL is dropped.
+    """
     try:
-        encrypted_bytes = base64.b64decode(b64_data.encode('utf-8'))
-        return cipher.decrypt(encrypted_bytes).decode('utf-8')
+        plain = cipher.decrypt(base64.b64decode(b64_data.encode('utf-8')))
+        text = plain.decode('utf-8', errors='replace' if plain.startswith(b'MP-0 ') else 'strict')
     except (UnicodeDecodeError, base64.binascii.Error) as e:
         raise DecryptionError(f"RC4 Decryption/Decode Error: {e}") from e
+    return text.replace('\x00', '')

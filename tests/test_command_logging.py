@@ -54,6 +54,7 @@ def test_the_v3_path_logs_neither_arguments_nor_the_reply(caplog):
                               payload=b"Position: 52.520000,13.405000")
         with caplog.at_level(logging.DEBUG):
             client._on_message(None, None, msg)
+            loop.run_until_complete(asyncio.sleep(0))
         assert fut.result() == "Position: 52.520000,13.405000"
     finally:
         loop.close()

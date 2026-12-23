@@ -7,7 +7,7 @@ from typing import Optional
 
 from app.config import settings
 from app.notifications.errors import InvalidPushTargetError
-from app.notifications.retry import TRANSIENT_EXCEPTIONS
+from app.notifications.retry import is_transient
 from app.services.apns_client import ApnsInvalidTokenError, build_client_from_settings
 
 logger = logging.getLogger(__name__)
@@ -71,9 +71,9 @@ def send_apns_notification(device_token: str, title: str, body: str, data: Optio
         return True
     except ApnsInvalidTokenError as e:
         raise InvalidPushTargetError(f"APNs token {device_token[:10]}... is invalid/unregistered: {e}") from e
-    except TRANSIENT_EXCEPTIONS:
-        raise  # rescheduled by the dispatcher, which does not block a worker to wait
     except Exception as e:
+        if is_transient(e):
+            raise  # rescheduled by the dispatcher, which does not block a worker to wait
         logger.error(f"APNs send failed for token {device_token[:10]}...: {e}")
         return False
 
@@ -95,8 +95,8 @@ def send_apns_badge_reset(device_token: str) -> bool:
         return True
     except ApnsInvalidTokenError as e:
         raise InvalidPushTargetError(f"APNs token {device_token[:10]}... is invalid/unregistered: {e}") from e
-    except TRANSIENT_EXCEPTIONS:
-        raise
     except Exception as e:
+        if is_transient(e):
+            raise
         logger.error(f"APNs badge reset failed for token {device_token[:10]}...: {e}")
         return False

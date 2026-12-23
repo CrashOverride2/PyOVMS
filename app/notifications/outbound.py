@@ -1,22 +1,12 @@
 """Outbound HTTP for the notification channels.
 
-Three concerns live here, all of which used to sit at the top of the monolithic
-notifications module:
+* the SSRF guard (`assert_safe_outbound_url`): every URL here is user-supplied;
+* DNS-rebind pinning (`pin_outbound_url`): connect to the address that was vetted;
+* the HTTP client (`post`): pooled per thread, redirect-free, with a bounded read, a
+  deadline for the whole request and an address check on the connection itself.
 
-* the SSRF guard (`assert_safe_outbound_url`) — every URL in this subsystem is
-  user-supplied (per-vehicle NTFY server, UnifiedPush endpoint), so nothing may be
-  requested before it has been resolved and inspected;
-* DNS-rebind pinning (`pin_outbound_url`) — connect to the address that was actually
-  vetted rather than resolving the name a second time;
-* the HTTP client itself (`post`) — pooled per thread, redirect-free, with a bounded
-  read of the response body.
-
-URLs here carry credentials (NTFY's query-auth token, userinfo), so anything written
-to a log goes through `redact_url()` first.
-
-Nothing in here touches the database or the Jinja environment, which is what makes it
-safe to import from `app.services.disposable_email_service` without dragging the whole
-notification stack (firebase_admin, smtplib, the template loader) along.
+URLs here carry credentials, so messages name `url_host()` or `redact_url()` only.
+No database or Jinja imports, so other services can use it on its own.
 """
 
 import ipaddress
@@ -30,8 +20,13 @@ from urllib.parse import urlparse, urlunparse
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
+from urllib3.util import connection as urllib3_connection
 
-from app.notifications.errors import OutboundBlockedError
+from app.notifications.errors import OutboundBlockedError, OutboundTransportError
+from app.utils.push_targets import has_unsafe_url_characters
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +34,13 @@ logger = logging.getLogger(__name__)
 # then says nothing is capped by the read timeout, while an unreachable host fails fast
 # instead of burning the full budget on the handshake.
 DEFAULT_TIMEOUT: Tuple[float, float] = (5.0, 10.0)
+
+# The whole exchange, connect to last body byte (name resolution excluded). The
+# timeouts above apply per socket operation only.
+TOTAL_TIMEOUT_SECONDS = 20.0
+
+# How many addresses of one name are tried.
+_MAX_CONNECT_ADDRESSES = 4
 
 # How much of a response body is read for logging. A push endpoint is a third-party
 # host we do not control; without a ceiling its error page is buffered into memory in
@@ -80,6 +82,15 @@ def clear_dns_cache() -> None:
         _dns_cache.clear()
 
 
+def _is_public_address(ip_str: str) -> bool:
+    """Whether an address may be connected to. ValueError when it is not one."""
+    addr = ipaddress.ip_address(ip_str.partition("%")[0])
+    return addr.is_global and not (
+        addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_reserved
+        or addr.is_multicast or getattr(addr, "is_site_local", False)
+    )
+
+
 def _resolve_and_validate(hostname: str) -> Optional[str]:
     """Resolve `hostname` and reject it if any address is non-global. Cached.
 
@@ -106,10 +117,10 @@ def _resolve_and_validate(hostname: str) -> Optional[str]:
     for _family, _type, _proto, _canonname, sockaddr in resolved_addrs:
         ip_str = sockaddr[0]
         try:
-            addr = ipaddress.ip_address(ip_str)
+            public = _is_public_address(ip_str)
         except ValueError:
             continue
-        if not addr.is_global or addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_reserved:
+        if not public:
             message = (
                 f"Outbound request to '{hostname}' resolves to non-global address {ip_str}. "
                 "SSRF protection: request blocked."
@@ -150,6 +161,9 @@ def assert_safe_outbound_url(url: str, allowed_schemes: tuple = ("http", "https"
     resolve the name a second time — see pin_outbound_url(). None when nothing parseable
     came back, which leaves the caller with the un-pinned URL and the check still applied.
     """
+    # Before any parsing: urllib.parse and urllib3 disagree about a backslash.
+    if has_unsafe_url_characters(url):
+        raise OutboundBlockedError("Outbound URL contains characters a URL may not contain.")
     try:
         parsed = urlparse(url)
         if parsed.scheme.lower() not in allowed_schemes:
@@ -159,12 +173,12 @@ def assert_safe_outbound_url(url: str, allowed_schemes: tuple = ("http", "https"
             )
         hostname = parsed.hostname
         if not hostname:
-            raise OutboundBlockedError(f"URL has no resolvable hostname: {url}")
+            raise OutboundBlockedError("URL has no resolvable hostname.")
         return _resolve_and_validate(hostname)
     except ValueError:
         raise
     except Exception as e:
-        raise OutboundBlockedError(f"SSRF URL validation failed for '{url}': {e}")
+        raise OutboundBlockedError(f"SSRF URL validation failed ({type(e).__name__}).")
 
 
 def pin_outbound_url(url: str, ip: Optional[str]) -> tuple[str, dict]:
@@ -228,6 +242,128 @@ def redact_url(url: str) -> str:
         return "<unparseable url>"
 
 
+def url_host(url: str) -> str:
+    """The host of a URL, for messages; the path may be a credential."""
+    try:
+        return urlparse(url).hostname or "<no host>"
+    except ValueError:
+        return "<unparseable url>"
+
+
+class _Deadline:
+    """Ends one request when its time is up, by shutting its socket down. `finish()` and
+    `_expire()` share a lock, so a late timer cannot hit the next request."""
+
+    def __init__(self, seconds: float):
+        self._ends_at = time.monotonic() + seconds
+        self._lock = threading.Lock()
+        self._sock = None
+        self._finished = False
+        self._timer = threading.Timer(seconds, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def remaining(self) -> float:
+        return self._ends_at - time.monotonic()
+
+    def attach(self, sock) -> None:
+        with self._lock:
+            self._sock = sock
+        if self.remaining() <= 0:
+            self._expire()
+
+    def finish(self) -> None:
+        with self._lock:
+            self._finished = True
+            self._sock = None
+        self._timer.cancel()
+
+    def _expire(self) -> None:
+        with self._lock:
+            if self._finished or self._sock is None:
+                return
+            try:
+                # SSLSocket.shutdown() would drop the TLS state under the reading thread.
+                socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+class _GuardedConnection:
+    """Connects to vetted addresses only, and hands its socket to the deadline. Checked
+    before connecting, so a second DNS answer cannot lead past the guard."""
+
+    def _new_conn(self):
+        deadline = getattr(_thread_local, "deadline", None)
+        host = self.host.strip("[]")
+        try:
+            addresses = socket.getaddrinfo(host, self.port, type=socket.SOCK_STREAM)
+        except socket.gaierror as e:
+            raise NameResolutionError(self.host, self, e) from e
+
+        error: Optional[Exception] = None
+        for _family, _type, _proto, _canonname, sockaddr in addresses[:_MAX_CONNECT_ADDRESSES]:
+            if not _is_public_address(sockaddr[0]):
+                raise OutboundBlockedError(
+                    f"'{self.host}' resolves to non-global address {sockaddr[0]}. "
+                    "SSRF protection: request blocked."
+                )
+            timeout = self.timeout
+            if deadline is not None:
+                remaining = max(0.1, deadline.remaining())
+                timeout = min(timeout, remaining) if isinstance(timeout, (int, float)) else remaining
+            try:
+                return urllib3_connection.create_connection(
+                    (sockaddr[0], self.port), timeout,
+                    source_address=self.source_address, socket_options=self.socket_options,
+                )
+            except OSError as e:
+                error = e
+                if deadline is not None and deadline.remaining() <= 0:
+                    break
+        if isinstance(error, TimeoutError):
+            raise ConnectTimeoutError(self, f"Connection to {self.host} timed out.") from error
+        raise NewConnectionError(self, f"Failed to establish a new connection: {error}") from error
+
+    def connect(self) -> None:
+        super().connect()
+        self._attach_to_deadline()
+
+    def request(self, *args, **kwargs):
+        # A pooled connection is already open and never goes through connect().
+        self._attach_to_deadline()
+        return super().request(*args, **kwargs)
+
+    def _attach_to_deadline(self) -> None:
+        deadline = getattr(_thread_local, "deadline", None)
+        if deadline is not None and self.sock is not None:
+            deadline.attach(self.sock)
+
+
+class _GuardedHTTPConnection(_GuardedConnection, HTTPConnection):
+    pass
+
+
+class _GuardedHTTPSConnection(_GuardedConnection, HTTPSConnection):
+    pass
+
+
+class _GuardedHTTPPool(HTTPConnectionPool):
+    ConnectionCls = _GuardedHTTPConnection
+
+
+class _GuardedHTTPSPool(HTTPSConnectionPool):
+    ConnectionCls = _GuardedHTTPSConnection
+
+
+class _GuardedAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _GuardedHTTPPool, "https": _GuardedHTTPSPool,
+        }
+
+
 class _BlockAllCookies(DefaultCookiePolicy):
     """Refuse to store or replay cookies.
 
@@ -267,7 +403,7 @@ def get_session() -> requests.Session:
     if session is None:
         session = requests.Session()
         session.cookies.set_policy(_BlockAllCookies())
-        adapter = HTTPAdapter(
+        adapter = _GuardedAdapter(
             pool_connections=_POOL_CONNECTIONS,
             pool_maxsize=_POOL_MAXSIZE,
             max_retries=0,  # retries are the caller's decision - see retry.py
@@ -298,6 +434,14 @@ def close_all_sessions() -> None:
     _thread_local.session = None
 
 
+def _describe_failure(error: requests.exceptions.RequestException) -> str:
+    """What went wrong, without the URL that str(error) quotes in full."""
+    cause = error.args[0] if error.args else None
+    # MaxRetryError keeps the actual failure in `reason`, which names host and port only.
+    reason = getattr(cause, "reason", None)
+    return f"{type(error).__name__}: {reason}" if reason is not None else type(error).__name__
+
+
 def post(
     url: str,
     *,
@@ -306,39 +450,50 @@ def post(
     json=None,
     timeout=DEFAULT_TIMEOUT,
     allowed_schemes: tuple = ("http", "https"),
+    total_timeout: float = TOTAL_TIMEOUT_SECONDS,
 ) -> Tuple[int, str]:
     """SSRF-checked, address-pinned, redirect-free POST.
 
-    Returns (status_code, body_snippet). Raises ValueError when the guard refuses the
-    URL; transport exceptions propagate so the retry decorator can classify them.
-
-    allow_redirects is off deliberately: a 302 is resolved by requests itself, which
-    means a fresh DNS lookup to a host nobody vetted — it would hand back exactly the
-    SSRF the guard above just closed.
+    Returns (status_code, body_snippet). Raises OutboundBlockedError (a ValueError) when
+    the URL is refused or malformed, OutboundTransportError when the exchange failed and
+    a later attempt may succeed. Neither carries the URL.
     """
     validated_ip = assert_safe_outbound_url(url, allowed_schemes=allowed_schemes)
     request_url, pin_headers = pin_outbound_url(url, validated_ip)
     merged_headers = {**(headers or {}), **pin_headers}
 
-    response = get_session().post(
-        request_url,
-        headers=merged_headers or None,
-        data=data,
-        json=json,
-        timeout=timeout,
-        allow_redirects=False,
-        stream=True,
-    )
+    deadline = _Deadline(total_timeout)
+    _thread_local.deadline = deadline
     try:
-        raw = response.raw.read(MAX_RESPONSE_SNIPPET_BYTES + 1, decode_content=True) or b""
-        if len(raw) > MAX_RESPONSE_SNIPPET_BYTES:
-            raw = raw[:MAX_RESPONSE_SNIPPET_BYTES]
-            logger.debug("Outbound response from %s truncated for logging.", redact_url(request_url))
-        snippet = raw.decode("utf-8", "replace")
-    except Exception:
-        snippet = ""
+        response = get_session().post(
+            request_url,
+            headers=merged_headers or None,
+            data=data,
+            json=json,
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,
+        )
+        try:
+            raw = response.raw.read(MAX_RESPONSE_SNIPPET_BYTES + 1, decode_content=True) or b""
+            if len(raw) > MAX_RESPONSE_SNIPPET_BYTES:
+                raw = raw[:MAX_RESPONSE_SNIPPET_BYTES]
+                logger.debug("Outbound response from %s truncated for logging.", url_host(url))
+            snippet = raw.decode("utf-8", "replace")
+        except Exception:
+            snippet = ""
+        finally:
+            response.close()
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError) as e:
+        # `from None`: the original, URL and all, would otherwise follow in the traceback.
+        raise OutboundTransportError(f"{url_host(url)}: {_describe_failure(e)}") from None
+    except requests.exceptions.RequestException as e:
+        # Malformed URL, unusable header value: the same request fails the same way.
+        raise OutboundBlockedError(f"{url_host(url)}: {type(e).__name__}") from None
     finally:
-        response.close()
+        _thread_local.deadline = None
+        deadline.finish()
 
     return response.status_code, snippet
 

@@ -13,6 +13,7 @@ from typing import Callable, Awaitable, Any, Dict, Optional
 import logging
 from app.utils.crypto import decrypt_data
 from app.utils.data_record_blocklist import get_record_blocklist
+from app.utils.timestamps import bounded_seconds
 from .crypto import calculate_hmac_b64digest
 
 logger = logging.getLogger(__name__)
@@ -214,7 +215,7 @@ async def _handle_car_notification_message(conn: ClientConnection, raw_payload: 
     type_text = {'I': 'Info', 'A': 'Alert', 'W': 'Warning', 'E': 'Error', 'F': 'Firmware'}.get(alert_type_char, 'Notification')
     title = f"OVMS {type_text}: {conn.vehicle_id}{f' ({id_part})' if id_part else ''}"
     
-    logger.info(f"TCP Car {conn.vehicle_id} sent P: Type='{alert_type_char}', ID='{id_part}', Title='{title}', Msg='{msg_text[:50]}'")
+    logger.info(f"TCP Car {conn.vehicle_id} sent P: Type='{alert_type_char}', ID='{id_part}' ({len(msg_text)} chars)")
     asyncio.create_task(asyncio.to_thread(
         notifications.dispatch_notification_to_vehicle,
         vehicle_id=conn.vehicle_id, title=title, message_plain=msg_text,
@@ -255,11 +256,12 @@ async def _handle_car_historical_data(conn: ClientConnection, msg_data: Historic
         db, crud.vehicle.get_vehicle_by_vehicle_id(db, conn.vehicle_id),
         data_payload=msg_data.data_blob,
         record_type=msg_data.record_type,
-        timestamp=now_utc + datetime.timedelta(seconds=msg_data.timediff_seconds),
+        timestamp=now_utc + bounded_seconds(msg_data.timediff_seconds),
         record_number=msg_data.record_number,
-        expires_at=now_utc + datetime.timedelta(seconds=msg_data.lifetime_seconds) if msg_data.lifetime_seconds > 0 else None
+        expires_at=now_utc + bounded_seconds(msg_data.lifetime_seconds) if msg_data.lifetime_seconds > 0 else None
     )
-    # Send acknowledgment for lowercase 'h'
+    # Acknowledged once stored or refused for good. An unreachable database raises
+    # instead, and the module resends the record.
     await conn.send_encrypted_message('h', msg_data.ackcode)
 
 async def _handle_car_historical_data_H(conn: ClientConnection, msg_data: HistoricalDataMessageH, db: Session):
@@ -281,7 +283,7 @@ async def _handle_car_historical_data_H(conn: ClientConnection, msg_data: Histor
         record_type=msg_data.record_type,
         timestamp=now_utc,  # Use current time, no timediff adjustment
         record_number=msg_data.record_number,
-        expires_at=now_utc + datetime.timedelta(seconds=msg_data.lifetime_seconds) if msg_data.lifetime_seconds > 0 else None
+        expires_at=now_utc + bounded_seconds(msg_data.lifetime_seconds) if msg_data.lifetime_seconds > 0 else None
     )
     # NO acknowledgment sent for uppercase 'H'
 

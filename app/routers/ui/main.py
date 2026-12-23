@@ -26,6 +26,7 @@ from .totp_rotation import router as totp_rotation_ui_router
 from .webauthn import router as webauthn_ui_router
 from .security_events import router as security_events_ui_router
 from .command_favorites import router as command_favorites_ui_router
+from .email_targets import router as email_targets_ui_router
 from .wellknown import router as wellknown_ui_router
 from app.utils.csrf_dependency import csrf_protect
 from app.utils.i18n_markers import N_
@@ -67,6 +68,7 @@ def ui_privacy_policy(
 router.include_router(dashboard_ui_router)
 router.include_router(auth_ui_router)
 router.include_router(registration_ui_router)
+router.include_router(email_targets_ui_router)
 router.include_router(admin_ui_router, prefix="/admin", tags=["Web UI - Admin"])
 router.include_router(autoprovision_ui_router, prefix="/admin/autoprovision", tags=["Web UI - Auto Provisioning"])
 router.include_router(totp_rotation_ui_router, prefix="/admin/totp", tags=["Web UI - TOTP Rotation"])

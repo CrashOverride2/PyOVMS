@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+
+{% block title %}{{ _(page_title) }}{% endblock %}
+
+{% block content %}
+<div class="max-w-md mx-auto bg-card-bg p-8 rounded-lg shadow-xl border border-border-color mt-12 text-center">
+    {% if state == 'ask' %}
+    <h1 class="text-2xl font-bold mb-4 text-neon-blue">{{ _('Confirm E-mail Notifications') }}</h1>
+    <p class="text-text-secondary mb-6">
+        {{ _('Do you want to receive the notifications of vehicle %(vehicle_id)s at %(address)s?') % {'vehicle_id': vehicle_id, 'address': address} }}
+    </p>
+    <form method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit"
+                class="block w-full px-6 py-2.5 text-sm font-medium text-dark-bg bg-neon-blue border border-neon-blue rounded-md hover:bg-neon-blue-darker hover:border-neon-blue-darker transition-all duration-200">
+            {{ _('Yes, send them to me') }}
+        </button>
+    </form>
+    <p class="text-text-secondary text-xs mt-4">{{ _('If you do not want them, just close this page. Nothing will be sent.') }}</p>
+    {% elif state == 'done' %}
+    <h1 class="text-2xl font-bold mb-4 text-green-400">{{ _('Address Confirmed') }}</h1>
+    <p class="text-text-secondary">
+        {{ _('The notifications of vehicle %(vehicle_id)s are now sent to %(address)s.') % {'vehicle_id': vehicle_id, 'address': address} }}
+    </p>
+    {% else %}
+    <h1 class="text-2xl font-bold mb-4 text-red-400">{{ _('Invalid Confirmation Link') }}</h1>
+    <p class="text-text-secondary">
+        {{ _('This link is invalid or older than %(days)s days, or the address was removed from the vehicle. The owner of the vehicle can have a new one sent.') % {'days': valid_days} }}
+    </p>
+    {% endif %}
+</div>
+{% endblock %}

@@ -32,12 +32,18 @@ def get_record_blocklist(db: Session) -> set:
         return blocklist
 
     value = DATA_RECORD_BLOCKLIST_DEFAULT
+    failed = False
     try:
         setting = crud.system_setting.get_setting(db, DATA_RECORD_BLOCKLIST_KEY)
         if setting is not None and setting.value is not None:
             value = setting.value
     except Exception as e:
         logger.error(f"Failed to read data record blocklist setting: {e}")
+        failed = True
+
+    if failed and cached_at:
+        # What was read last, not the default: a custom list came undone for a minute.
+        return blocklist
 
     blocklist = {t.strip() for t in value.split(',') if t.strip()}
     _cache = (now, blocklist)

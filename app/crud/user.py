@@ -8,10 +8,12 @@ from app.models import db as models_db
 from app.models import api as models_api
 from app import security
 from app.config import settings
+from app.security_manager import security_manager
 from app.services.mqtt_sync_worker import mqtt_sync_worker
 from app.services.mqtt_retained_purge import DISCOVERY_SEGMENT, retained_purge
 from app.utils import mqtt_topic_auth
-from app.services.metric_history.recorder import metric_recorder
+from app.crud.vehicle import delete_recorded_data
+from app.services import vehicle_state
 from app.websocket_manager import manager as websocket_manager, vehicle_topic
 
 logger = logging.getLogger(__name__)
@@ -46,6 +48,28 @@ def get_user_by_username(db: Session, username: str) -> Optional[models_db.User]
 
 def get_user_by_email(db: Session, email: str) -> Optional[models_db.User]:
     return db.query(models_db.User).filter(models_db.User.email == email).first()
+
+def is_email_registered(db: Session, email: str, exclude_user_id: Optional[int] = None) -> bool:
+    """Whether another account has this address, in whatever spelling of upper and lower case."""
+    query = db.query(models_db.User.id).filter(func.lower(models_db.User.email) == email.lower())
+    if exclude_user_id is not None:
+        query = query.filter(models_db.User.id != exclude_user_id)
+    return query.first() is not None
+
+
+def find_user_for_password_reset(db: Session, email: str) -> Optional[models_db.User]:
+    """The active account a reset mail for this address belongs to, or None. The exact
+    spelling wins; otherwise any case, but only if it names one account."""
+    exact = get_user_by_email(db, email)
+    if exact:
+        return exact if exact.is_active else None
+    matches = db.query(models_db.User).filter(
+        func.lower(models_db.User.email) == email.lower(), models_db.User.is_active == True
+    ).limit(2).all()
+    if len(matches) > 1:
+        logger.warning("Password reset: the address matches several accounts that differ only in case; none mailed.")
+        return None
+    return matches[0] if matches else None
 
 def get_users(db: Session, skip: int = 0, limit: int = 100) -> List[models_db.User]:
     return db.query(models_db.User).order_by(models_db.User.username).offset(skip).limit(limit).all()
@@ -126,6 +150,7 @@ def update_user(db: Session, user_db: models_db.User, user_in: models_api.UserUp
     old_username = user_db.username
     old_is_active = user_db.is_active
     old_is_admin = user_db.is_admin
+    old_email = user_db.email
     password_changed = bool(update_data.get("password"))
 
     if password_changed:
@@ -136,6 +161,17 @@ def update_user(db: Session, user_db: models_db.User, user_in: models_api.UserUp
     for field, value in update_data.items():
         if field != "password":
             setattr(user_db, field, value)
+
+    # A reset link mailed earlier must not outlive the change.
+    if password_changed or user_db.email != old_email:
+        user_db.password_reset_token = None
+        user_db.password_reset_token_expires_at = None
+
+    # An admin's decision settles the verification too. Only on a real change: the edit
+    # form sends is_active every time.
+    if user_db.is_active != old_is_active:
+        user_db.email_verification_token = None
+        user_db.email_verification_token_expires_at = None
 
     user_db.updated_at = datetime.datetime.now(datetime.timezone.utc)
     db.commit()
@@ -190,6 +226,12 @@ def update_user(db: Session, user_db: models_db.User, user_in: models_api.UserUp
             f"their vehicles and ACL regeneration."
         )
         _queue_broker_resync_for_user(db, user_db)
+        if not user_db.is_active:
+            # The V2 login refuses a deactivated owner; close what is already connected.
+            vehicle_state.disconnect_v2(
+                *(row.vehicle_id for row in db.query(models_db.Vehicle.vehicle_id)
+                  .filter(models_db.Vehicle.owner_id == user_db.id)),
+                reason="owner deactivated")
 
     # Admin rights decide which support grants this account's API keys reach on the broker.
     if 'is_admin' in update_data and user_db.is_admin != old_is_admin:
@@ -216,9 +258,9 @@ def delete_user(db: Session, user_id: int) -> Optional[models_db.User]:
         # Note the owned vehicles before the cascade removes them: their broker
         # logins have to be revoked explicitly, an ACL rebuild alone would leave
         # the password entries behind.
-        owned_vehicle_ids = [
-            v.vehicle_id for v in db.query(models_db.Vehicle).filter(models_db.Vehicle.owner_id == db_user.id).all()
-        ]
+        owned_vehicles = db.query(models_db.Vehicle.id, models_db.Vehicle.vehicle_id).filter(
+            models_db.Vehicle.owner_id == db_user.id).all()
+        owned_vehicle_ids = [v.vehicle_id for v in owned_vehicles]
 
         # The audit trail outlives the account, so security_events is not cascaded — but
         # it is also the one table referencing users.id with no ORM relationship behind
@@ -236,12 +278,12 @@ def delete_user(db: Session, user_id: int) -> Optional[models_db.User]:
             )
 
         username = db_user.username
+        delete_recorded_data(db, [v.id for v in owned_vehicles])
         db.delete(db_user)
         db.commit()
 
         # The cascade bypasses delete_vehicle() and its cache invalidation.
-        mqtt_topic_auth.forget(*owned_vehicle_ids)
-        metric_recorder.forget(*owned_vehicle_ids)
+        vehicle_state.forget(*owned_vehicle_ids, reason="account deleted")
         # Before the resync is queued, see delete_vehicle().
         retained_purge.retire(username, owned_vehicle_ids + [DISCOVERY_SEGMENT])
         for vehicle_id in owned_vehicle_ids:
@@ -286,20 +328,10 @@ def activate_user_and_clear_token(db: Session, user: models_db.User) -> models_d
     return user
 
 def get_users_with_expired_verification(db: Session) -> List[models_db.User]:
-    """
-    Registrations whose verification link expired unused.
+    """Registrations whose verification link expired unused.
 
-    An unverified account can never log in, so nothing would ever warn or delete it
-    through the lifecycle housekeeping (that path only considers active users) — it
-    stayed forever, and with it the username and the e-mail address: the registration
-    form answers a collision with the generic success page, so one typo in the address
-    locked the chosen username for good.
-
-    The *pending token* is the discriminator, not is_active alone. An account an admin
-    deactivated has is_active=False and no token, and one an admin activated by hand
-    keeps its token but is_active=True; neither is touched here. Accounts with
-    vehicles are excluded as well: none can arrive there through the registration
-    flow, and this pass must never cascade into vehicle data.
+    The pending token is the discriminator, not is_active alone: an account an admin
+    deactivated or activated has none. Accounts with vehicles are excluded.
     """
     now = datetime.datetime.now(datetime.timezone.utc)
     return (
@@ -426,6 +458,8 @@ def reset_user_password(db: Session, user: models_db.User, new_password: str) ->
     db.commit()
     db.refresh(user)
     _end_browser_sessions(user.id)
+    # The failures of the forgotten password must not lock out the new one.
+    security_manager.clear_login_failures(user.username)
 
     from app.crud import apikey as crud_apikey
 
@@ -475,14 +509,13 @@ def get_users_needing_deletion_warning(db: Session, no_login_days: int = 30) -> 
 
 
 def get_users_to_auto_delete(db: Session, grace_days: int = 7) -> List[models_db.User]:
-    """
-    Non-admin users where a deletion warning was sent more than grace_days ago
-    and they still have no vehicles.
-    """
+    """Active non-admin users where a deletion warning was sent more than grace_days ago
+    and they still have no vehicles."""
     cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=grace_days)
     return (
         db.query(models_db.User)
         .filter(
+            models_db.User.is_active == True,
             models_db.User.is_admin == False,
             models_db.User.account_deletion_reminder_sent_at.isnot(None),
             models_db.User.account_deletion_reminder_sent_at <= cutoff,

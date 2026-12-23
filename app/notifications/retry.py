@@ -10,6 +10,7 @@ import requests
 # Imported as a submodule on purpose: `import firebase_admin` alone does not bind
 # firebase_admin.exceptions, and the tuple below is built at import time.
 from firebase_admin import exceptions as firebase_exceptions
+from google.auth import exceptions as google_auth_exceptions
 
 from app.notifications.errors import TransientDeliveryError
 from app.services.apns_client import ApnsTransientError
@@ -30,6 +31,10 @@ TRANSIENT_EXCEPTIONS = (
     OSError,
     firebase_exceptions.UnavailableError,
     firebase_exceptions.InternalError,
+    firebase_exceptions.DeadlineExceededError,   # FCM did not answer in time
+    firebase_exceptions.ResourceExhaustedError,  # 429, QuotaExceededError included
+    # The access token for FCM could not be fetched (raised by google.auth itself).
+    google_auth_exceptions.TransportError,
     ApnsTransientError,
 )
 
@@ -49,7 +54,6 @@ NON_RETRYABLE_EXCEPTIONS = (
     requests.exceptions.InvalidSchema,
     requests.exceptions.InvalidURL,
     requests.exceptions.InvalidHeader,
-    smtplib.SMTPAuthenticationError,
     smtplib.SMTPNotSupportedError,
 )
 
@@ -61,14 +65,8 @@ SMTP_PERMANENT_FAILURE_CODE = 500
 def _smtp_is_permanent(exc: BaseException) -> bool:
     """Whether an smtplib failure carries a permanent (5xx) reply code.
 
-    `smtplib.SMTPException` derives from OSError, so the blanket OSError entry above
-    swept every SMTP failure into "transient" — including a 550 spam rejection or a
-    552 message-too-large, each of which then burned the queue's full ~40-minute retry
-    schedule, per recipient, to arrive at the answer it already had on the first try.
-
-    The reply code is what decides, not the exception class: a 4xx is exactly the case
-    retrying exists for (greylisting answers 450, and giving up on it would mean never
-    delivering to a greylisting recipient at all).
+    The reply code decides, not the exception class (SMTPException derives from OSError):
+    4xx, greylisting and 454 included, is worth a retry; 535 is final.
     """
     if isinstance(exc, smtplib.SMTPRecipientsRefused):
         # Raised when *every* recipient was refused; the codes are per address.
@@ -79,13 +77,22 @@ def _smtp_is_permanent(exc: BaseException) -> bool:
     return False
 
 
+def _is_gateway_error(exc: BaseException) -> bool:
+    """A 5xx firebase_admin has no class for: 502 and 504 arrive as UnknownError."""
+    if not isinstance(exc, firebase_exceptions.UnknownError):
+        return False
+    return getattr(exc.http_response, "status_code", 0) >= 500
+
+
 def is_transient(exc: BaseException) -> bool:
     """Whether `exc` is worth another attempt."""
     if isinstance(exc, NON_RETRYABLE_EXCEPTIONS):
         return False
     if _smtp_is_permanent(exc):
         return False
-    return isinstance(exc, TRANSIENT_EXCEPTIONS)
+    if isinstance(exc, google_auth_exceptions.RefreshError):
+        return bool(exc.retryable)
+    return isinstance(exc, TRANSIENT_EXCEPTIONS) or _is_gateway_error(exc)
 
 
 # Backoff between push attempts, in seconds; one entry per retry, so a target is tried
@@ -93,6 +100,9 @@ def is_transient(exc: BaseException) -> bool:
 # no thread is held while it elapses — the whole schedule spans about a minute and a
 # half, which is the outer limit of when a "charge complete" is still worth delivering.
 PUSH_RETRY_DELAYS_SECONDS = (5.0, 20.0, 60.0)
+
+# How long a notification waits for the database before it is given up.
+DATABASE_RETRY_DELAYS_SECONDS = (10.0, 30.0, 60.0, 120.0, 300.0)
 
 # Up to this much is added on top, proportionally, at random.
 #
@@ -112,7 +122,15 @@ def backoff_delay(attempt: int) -> float:
     `attempt` is 1-based and counts attempts already made. Returns 0.0 once the budget
     is spent, which the caller reads as "give up" — see MAX_SEND_ATTEMPTS.
     """
-    if attempt < 1 or attempt > len(PUSH_RETRY_DELAYS_SECONDS):
+    return _jittered(PUSH_RETRY_DELAYS_SECONDS, attempt)
+
+
+def database_backoff_delay(attempt: int) -> float:
+    """Like backoff_delay(), for a dispatch that could not read the database."""
+    return _jittered(DATABASE_RETRY_DELAYS_SECONDS, attempt)
+
+
+def _jittered(delays: tuple, attempt: int) -> float:
+    if attempt < 1 or attempt > len(delays):
         return 0.0
-    base = PUSH_RETRY_DELAYS_SECONDS[attempt - 1]
-    return base * (1.0 + random.random() * RETRY_JITTER_FRACTION)
+    return delays[attempt - 1] * (1.0 + random.random() * RETRY_JITTER_FRACTION)

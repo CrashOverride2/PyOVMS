@@ -1,15 +1,15 @@
 """UnifiedPush delivery.
 
 The endpoint is a full URL chosen by the client's distributor, so it goes through the
-same SSRF guard as NTFY — restricted to https, which is what lets the pinning in
-outbound.py stay a no-op here (see its docstring).
+same SSRF guard as NTFY, restricted to https. Only its host is ever logged: the full URL
+is the whole authorisation to notify the device.
 """
 
 import logging
 from typing import Dict, Optional
 
 from app.notifications.errors import InvalidPushTargetError, TransientDeliveryError
-from app.notifications.outbound import post
+from app.notifications.outbound import post, url_host
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +31,7 @@ def send_unified_push_notification(endpoint_url: str, title: str, body: str, dat
         return False
 
     if 200 <= status_code < 300:
-        logger.info(f"UnifiedPush notification sent to {endpoint_url[:40]}...")
+        logger.info(f"UnifiedPush notification sent to {url_host(endpoint_url)}")
         return True
 
     if status_code in GONE_STATUS_CODES:
@@ -44,7 +44,7 @@ def send_unified_push_notification(endpoint_url: str, title: str, body: str, dat
         raise TransientDeliveryError(f"UnifiedPush endpoint returned HTTP {status_code}")
 
     logger.error(
-        f"UnifiedPush endpoint {endpoint_url[:40]}... returned HTTP {status_code}. "
+        f"UnifiedPush endpoint on {url_host(endpoint_url)} returned HTTP {status_code}. "
         f"Will not retry. Response: {response_body}"
     )
     return False
@@ -71,5 +71,5 @@ def send_unified_push_badge_reset(endpoint_url: str) -> bool:
         raise InvalidPushTargetError(f"UnifiedPush endpoint gone (HTTP {status_code})")
     if status_code == 429 or status_code >= 500:
         raise TransientDeliveryError(f"UnifiedPush endpoint returned HTTP {status_code}")
-    logger.error(f"UnifiedPush badge reset to {endpoint_url[:40]}... returned HTTP {status_code}.")
+    logger.error(f"UnifiedPush badge reset to {url_host(endpoint_url)} returned HTTP {status_code}.")
     return False

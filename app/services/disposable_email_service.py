@@ -2,6 +2,7 @@ import datetime
 import json
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Optional, Set, Tuple
@@ -21,6 +22,8 @@ _MAX_REMOTE_LIST_BYTES = 16 * 1024 * 1024
 
 REMOTE_CACHE_PATH = Path("data/disposable_email_domains_remote.txt")
 DEFAULT_REFRESH_HOURS = 24
+# After a failed download nothing is asked again for this long.
+_REMOTE_RETRY_AFTER_SECONDS = 10 * 60
 _SETTINGS_KEYS = [
     "DISPOSABLE_EMAIL_FILTER_ENABLED",
     "DISPOSABLE_EMAIL_SOURCE",
@@ -65,6 +68,8 @@ class DisposableEmailService:
         self._cached_whitelist: Set[str] = set()
         self._cached_config: Optional[DisposableEmailConfig] = None
         self._cached_signature: Optional[str] = None
+        # (settings signature, monotonic time to try again): saved settings start afresh.
+        self._remote_backoff: Optional[Tuple[str, float]] = None
 
     def _parse_bool(self, value: Optional[str], default: bool = False) -> bool:
         if value is None:
@@ -249,7 +254,8 @@ class DisposableEmailService:
         return domains
 
     def _load_domains_for_config(
-        self, db: Session, config: DisposableEmailConfig, refresh_due: Optional[bool] = None
+        self, db: Session, config: DisposableEmailConfig, refresh_due: Optional[bool] = None,
+        signature: str = "",
     ) -> Set[str]:
         # Remote source: refresh on schedule or when cache is empty
         if config.source == "remote":
@@ -266,6 +272,15 @@ class DisposableEmailService:
                         len(cached_file_domains),
                     )
 
+            if self._remote_backoff and (not self._cached_domains or refresh_due):
+                failed_signature, retry_at = self._remote_backoff
+                if failed_signature == signature and time.monotonic() < retry_at:
+                    if self._cached_domains:
+                        return self._cached_domains
+                    raise DisposableEmailListUnavailable(
+                        "Disposable email list unavailable; the last download failed recently."
+                    )
+
             if not self._cached_domains:
                 logger.info("Disposable email cache empty; fetching remote list.")
             elif refresh_due:
@@ -279,7 +294,9 @@ class DisposableEmailService:
                 try:
                     self._cached_domains = self._fetch_remote_domains(db, config)
                     config.last_fetched_at = datetime.datetime.now(datetime.timezone.utc)
+                    self._remote_backoff = None
                 except DisposableEmailListUnavailable as exc:
+                    self._remote_backoff = (signature, time.monotonic() + _REMOTE_RETRY_AFTER_SECONDS)
                     logger.warning("%s", exc)
                     if self._cached_domains:
                         logger.info(
@@ -335,7 +352,7 @@ class DisposableEmailService:
 
             if needs_reload:
                 logger.info("Reloading disposable email domains (%s).", ", ".join(reasons))
-                domains = self._load_domains_for_config(db, config, refresh_due=refresh_due)
+                domains = self._load_domains_for_config(db, config, refresh_due=refresh_due, signature=signature)
             else:
                 domains = self._cached_domains
                 logger.debug("Using cached disposable email domains (count=%d).", len(domains))

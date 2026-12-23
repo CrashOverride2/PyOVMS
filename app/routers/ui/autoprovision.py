@@ -9,7 +9,7 @@ from app import crud
 from app.models import api as models_api, db as models_db
 from . import templates, get_common_template_vars, get_translator, format_validation_error
 from app.utils.i18n_markers import N_
-from app.dependencies import require_admin_user_from_cookie
+from app.dependencies import RowId, require_admin_user_from_cookie
 from app.csrf_protection import verify_csrf_token
 from app.utils.crypto import decrypt_data
 
@@ -50,7 +50,7 @@ def ui_add_autoprovision_profile_submit_route(
     target_server_password: str = Form(...),
     target_vehicle_name: str = Form(None),
     target_module_password: str = Form(None),
-    is_active: bool = Form(True),
+    is_active: bool = Form(False),  # an unticked checkbox is not sent
     csrf_token: str = Form(...),
     db: Session = Depends(get_db),
     current_admin: models_db.User = Depends(require_admin_user_from_cookie)
@@ -86,7 +86,7 @@ def ui_add_autoprovision_profile_submit_route(
 
 @router.get("/{profile_id}/edit", response_class=HTMLResponse, name="ui_edit_autoprovision_profile_form")
 def ui_edit_autoprovision_profile_form_route(
-    request: Request, profile_id: int, db: Session = Depends(get_db),
+    request: Request, profile_id: RowId, db: Session = Depends(get_db),
     current_admin: models_db.User = Depends(require_admin_user_from_cookie)
 ):
     _ = get_translator(request)
@@ -115,7 +115,7 @@ def ui_edit_autoprovision_profile_form_route(
 
 @router.post("/{profile_id}/edit", response_class=RedirectResponse, name="ui_edit_autoprovision_profile_submit")
 def ui_edit_autoprovision_profile_submit_route(
-    request: Request, profile_id: int,
+    request: Request, profile_id: RowId,
     ap_key: str = Form(...),
     target_vehicle_id: str = Form(...),
     target_server_password: str = Form(...),
@@ -162,7 +162,7 @@ def ui_edit_autoprovision_profile_submit_route(
 
 @router.post("/{profile_id}/delete", response_class=RedirectResponse, name="ui_delete_autoprovision_profile")
 def ui_delete_autoprovision_profile_route(
-    request: Request, profile_id: int,
+    request: Request, profile_id: RowId,
     csrf_token: str = Form(...),
     db: Session = Depends(get_db),
     current_admin: models_db.User = Depends(require_admin_user_from_cookie)

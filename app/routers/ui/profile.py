@@ -1,6 +1,7 @@
 import re
 from urllib.parse import quote_plus
 from fastapi import APIRouter, Request, Depends, Form, HTTPException, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy.orm import Session
 from typing import Optional
@@ -17,7 +18,7 @@ from app.models import db as models_db
 from app.models.db import WebAuthnCredential
 from . import templates, get_common_template_vars, get_translator, format_validation_error
 from app.utils.i18n_markers import N_
-from app.dependencies import require_current_user_from_cookie_fully_authenticated, get_client_ip
+from app.dependencies import RowId, require_current_user_from_cookie_fully_authenticated, get_client_ip
 from app.config import settings
 from app.csrf_protection import verify_csrf_token, get_csrf_token
 from app.security_events import security_event_logger, SecurityEventType
@@ -37,6 +38,8 @@ from fastapi.responses import JSONResponse
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+MAX_API_KEY_EXPIRY_DAYS = 36_500
 
 @router.get("/csrf-token", name="ui_profile_get_csrf_token")
 def get_profile_csrf_token(
@@ -256,8 +259,7 @@ def ui_update_profile_submit_route(
             return step_up
         if email_to_update:
             update_payload_dict['email'] = email_to_update
-            existing_user = crud.user.get_user_by_email(db, email=email_to_update)
-            if existing_user and existing_user.id != current_user.id:
+            if crud.user.is_email_registered(db, email_to_update, exclude_user_id=current_user.id):
                 # Escape the message only — `&tab=info` is a separate parameter and
                 # must stay outside the escaped part. Without this an address
                 # containing '&' would inject query parameters of its own.
@@ -318,7 +320,6 @@ def ui_change_password_submit_route(
     try:
         user_in_update = models_api.UserUpdate(password=new_password)
     except ValidationError as e:
-        security_manager.record_failure(client_ip, 'login')
         error_detail = format_validation_error(_, e)
         return RedirectResponse(url=f"{base_redirect_url}?error_message={quote_plus(str(error_detail))}&tab=password", status_code=status.HTTP_303_SEE_OTHER)
         
@@ -371,6 +372,9 @@ def ui_create_api_key_route(
             days_int = int(expires_in_days)
             if days_int <= 0:
                 return RedirectResponse(url=f"{base_redirect_url}?error_message={quote_plus(_("Expiry days must be a positive number."))}&tab=apikeys", status_code=status.HTTP_303_SEE_OTHER)
+            # Past the year 9999 timedelta and the date itself raise OverflowError.
+            if days_int > MAX_API_KEY_EXPIRY_DAYS:
+                raise ValueError(days_int)
             expires_delta = datetime.timedelta(days=days_int)
         except (ValueError, TypeError):
             return RedirectResponse(url=f"{base_redirect_url}?error_message={quote_plus(_("Invalid value for expiry days."))}&tab=apikeys", status_code=status.HTTP_303_SEE_OTHER)
@@ -399,7 +403,7 @@ def ui_create_api_key_route(
 @router.post("/apikeys/{api_key_id}/delete", response_class=RedirectResponse, name="ui_delete_api_key")
 def ui_delete_api_key_route(
     request: Request,
-    api_key_id: int,
+    api_key_id: RowId,
     csrf_token: str = Form(...),
     db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_current_user_from_cookie_fully_authenticated),
@@ -600,7 +604,7 @@ async def ui_delete_profile_submit_route(
         )
     except Exception:
         pass
-    crud.user.delete_user(db, user_id=user_id_to_delete)
+    await run_in_threadpool(crud.user.delete_user, db, user_id_to_delete)
     
     login_url = str(request.url_for('ui_login_form'))
     redirect_response = RedirectResponse(url=f"{login_url}?success_message={quote_plus(_("Account '%(name)s' has been deleted.") % {'name': username_deleted})}", status_code=status.HTTP_303_SEE_OTHER)
@@ -630,7 +634,7 @@ async def ui_delete_profile_submit_route(
 @router.get("/config-backups/{backup_id}/download", name="ui_download_config_backup")
 def ui_download_config_backup_route(
     request: Request,
-    backup_id: int,
+    backup_id: RowId,
     db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_current_user_from_cookie_fully_authenticated),
 ):
@@ -659,7 +663,7 @@ def ui_download_config_backup_route(
              name="ui_delete_config_backup")
 def ui_delete_config_backup_route(
     request: Request,
-    backup_id: int,
+    backup_id: RowId,
     csrf_token: str = Form(...),
     db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_current_user_from_cookie_fully_authenticated),

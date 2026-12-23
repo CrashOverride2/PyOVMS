@@ -1,7 +1,7 @@
 from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey, Text, Index, LargeBinary, JSON, UniqueConstraint
 from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import relationship
-from sqlalchemy.sql import false as sa_false
+from sqlalchemy.sql import false as sa_false, true as sa_true
 from app.database import Base
 import datetime
 
@@ -85,6 +85,8 @@ class Vehicle(Base):
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc))
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.datetime.now(datetime.timezone.utc), onupdate=lambda: datetime.datetime.now(datetime.timezone.utc))
     unused_reminder_sent_at = Column(DateTime(timezone=True), nullable=True)
+    # When the owner was last told that this vehicle's logins are refused.
+    login_rejected_mail_at = Column(DateTime(timezone=True), nullable=True)
 
     # Support mode: while now < support_until, every admin may access this vehicle.
     # A grant is void unless support_granted_by_id is the owner.
@@ -133,6 +135,8 @@ class PushSubscription(Base):
     ntfy_auth_user = Column(String(100), nullable=True)
     ntfy_auth_password = Column(LargeBinary, nullable=True)
     ntfy_auth_query_param_name = Column(String(50), nullable=True)
+    # False only for an e-mail address whose reader has not agreed yet.
+    confirmed = Column(Boolean, nullable=False, default=True, server_default=sa_true())
 
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc))
     updated_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc), onupdate=lambda: datetime.datetime.now(datetime.timezone.utc))

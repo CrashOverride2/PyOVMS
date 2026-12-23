@@ -8,7 +8,8 @@ from app.models import db as models_db
 from app.models import api as models_api
 from app.services.mqtt_sync_worker import mqtt_sync_worker
 from app.services.mqtt_retained_purge import retained_purge
-from app.utils.crypto import encrypt_data
+from app.utils.crypto import decrypt_data, encrypt_data
+from app.services import vehicle_state
 from app.utils import mqtt_topic_auth
 from app.services.metric_history.recorder import metric_recorder
 from app.websocket_manager import manager as websocket_manager, vehicle_topic
@@ -21,6 +22,9 @@ logger = logging.getLogger(__name__)
 _IDS_PER_QUERY = 500
 
 def get_vehicle_by_vehicle_id(db: Session, vehicle_id: str) -> Optional[models_db.Vehicle]:
+    # PostgreSQL's driver raises on a NUL; no vehicle id has one.
+    if "\x00" in vehicle_id:
+        return None
     return db.query(models_db.Vehicle).options(joinedload(models_db.Vehicle.owner)).filter(models_db.Vehicle.vehicle_id == vehicle_id.upper()).first()
 
 def get_vehicles_by_vehicle_ids(db: Session, vehicle_ids: Iterable[str]) -> Dict[str, models_db.Vehicle]:
@@ -83,6 +87,12 @@ def create_vehicle(db: Session, vehicle_in: models_api.VehicleCreate, owner_id: 
 
     return db_vehicle
 
+def _is_current_password(db_vehicle: models_db.Vehicle, password: str) -> bool:
+    try:
+        return decrypt_data(db_vehicle.encrypted_server_password) == password
+    except Exception:
+        return False  # unreadable (a changed key): whatever is set now replaces it
+
 def update_vehicle(db: Session, vehicle_db_id: int, vehicle_in: models_api.VehicleUpdate) -> Optional[models_db.Vehicle]:
     db_vehicle = get_vehicle_by_id(db, vehicle_db_id)
     if not db_vehicle:
@@ -91,9 +101,12 @@ def update_vehicle(db: Session, vehicle_db_id: int, vehicle_in: models_api.Vehic
     old_protocol = db_vehicle.protocol
     old_vehicle_id = db_vehicle.vehicle_id
     update_data = vehicle_in.model_dump(exclude_unset=True)
+    server_password_replaced = False
 
     for field, value in update_data.items():
         if field == "server_password" and value is not None:
+            # The edit form sends the password back unchanged; that ends no connection.
+            server_password_replaced = not _is_current_password(db_vehicle, value)
             db_vehicle.encrypted_server_password = encrypt_data(value)
         elif field == "module_password":
             db_vehicle.encrypted_module_password = encrypt_data(value) if value else None
@@ -111,7 +124,11 @@ def update_vehicle(db: Session, vehicle_db_id: int, vehicle_in: models_api.Vehic
     # Owner and protocol are cached; invalidate before the purge publishes its clears.
     mqtt_topic_auth.forget(old_vehicle_id, db_vehicle.vehicle_id)
     if old_vehicle_id != db_vehicle.vehicle_id:
-        metric_recorder.forget(old_vehicle_id)
+        vehicle_state.forget(old_vehicle_id, reason="vehicle id changed")
+    if "enable_charge_logging" in update_data:
+        vehicle_state.settings_changed(db_vehicle.vehicle_id)
+    if server_password_replaced:
+        vehicle_state.disconnect_v2(db_vehicle.vehicle_id, reason="server password changed")
     if "enable_metric_history" in update_data:
         metric_recorder.set_enabled(db_vehicle.vehicle_id, bool(db_vehicle.enable_metric_history))
 
@@ -135,6 +152,25 @@ def update_vehicle(db: Session, vehicle_db_id: int, vehicle_in: models_api.Vehic
 
     return db_vehicle
 
+def delete_recorded_data(db: Session, vehicle_db_ids: Iterable[int]) -> None:
+    """Delete what these vehicles recorded, one statement per table, without committing.
+
+    Called right before the ORM delete, whose cascades would load every row. Children
+    before parents, as PostgreSQL and MySQL enforce the keys.
+    """
+    from app.services.charge_logger.models import ChargeLog, ChargeLogPoint
+    from app.services.event_logger.models import VehicleEvent
+
+    for vehicle_db_id in vehicle_db_ids:
+        charge_log_ids = db.query(ChargeLog.id).filter(ChargeLog.vehicle_id_fk == vehicle_db_id)
+        for query in (
+            db.query(ChargeLogPoint).filter(ChargeLogPoint.charge_log_id_fk.in_(charge_log_ids.scalar_subquery())),
+            db.query(ChargeLog).filter(ChargeLog.vehicle_id_fk == vehicle_db_id),
+            db.query(VehicleEvent).filter(VehicleEvent.vehicle_id_fk == vehicle_db_id),
+            db.query(models_db.HistoricalData).filter(models_db.HistoricalData.vehicle_id_fk == vehicle_db_id),
+        ):
+            query.delete(synchronize_session=False)
+
 def delete_vehicle(db: Session, vehicle_db_id: int) -> Optional[models_db.Vehicle]:
     db_vehicle = get_vehicle_by_id(db, vehicle_db_id)
     if db_vehicle:
@@ -142,11 +178,11 @@ def delete_vehicle(db: Session, vehicle_db_id: int) -> Optional[models_db.Vehicl
         protocol_was = db_vehicle.protocol
         owner_username = db_vehicle.owner.username if db_vehicle.owner else None
         
+        delete_recorded_data(db, [db_vehicle.id])
         db.delete(db_vehicle)
         db.commit()
-        mqtt_topic_auth.forget(vehicle_id_to_remove)
-        # Held values must not become the history of the next vehicle with this id.
-        metric_recorder.forget(vehicle_id_to_remove)
+        # Nothing held in memory may become that of the next vehicle with this id.
+        vehicle_state.forget(vehicle_id_to_remove)
 
         # FlashMQ hides a revoked publisher's retained messages without deleting them,
         # so the prefix is captured before the resync revokes the module.

@@ -12,6 +12,7 @@ from app.protocols.v2.main import handle_incoming_message
 from app.config import settings
 from app.database import SessionLocal
 from app.security_manager import security_manager
+from app.utils.db_errors import is_db_unavailable, log_db_unavailable
 
 logger = logging.getLogger(__name__)
 
@@ -26,14 +27,19 @@ _TLS_HANDSHAKE_TIMEOUT = 15  # seconds
 _MAX_BLANK_LINES_BEFORE_AUTH = 3
 
 _connection_semaphore: Optional[asyncio.Semaphore] = None
+# Read and written on the event loop only, never with an `await` between the check and
+# the change, so it needs no lock.
 _per_ip_count: Dict[str, int] = defaultdict(int)
-_per_ip_lock: Optional[asyncio.Lock] = None
 
 
 def _init_connection_limiters():
-    global _connection_semaphore, _per_ip_lock
+    global _connection_semaphore
     _connection_semaphore = asyncio.Semaphore(_MAX_TOTAL_CONNECTIONS)
-    _per_ip_lock = asyncio.Lock()
+
+
+def _reject(writer: asyncio.StreamWriter) -> None:
+    """Drop a connection we never took on: no goodbye, and nothing to wait for."""
+    writer.transport.abort()
 
 
 async def client_connection_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, is_ssl: bool = False):
@@ -46,35 +52,22 @@ async def client_connection_handler(reader: asyncio.StreamReader, writer: asynci
     client_ip = addr[0]
     if security_manager.is_blocked(client_ip):
         logger.critical(f"TCP Connection REJECTED from blocked IP: {client_ip}")
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except Exception:
-            pass
+        _reject(writer)
         return
 
     # Global connection cap
     if _connection_semaphore is None or not await _try_acquire_semaphore():
         logger.warning(f"TCP Connection REJECTED from {addr_str}: global connection limit ({_MAX_TOTAL_CONNECTIONS}) reached.")
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except Exception:
-            pass
+        _reject(writer)
         return
 
     # Per-IP connection cap
-    async with _per_ip_lock:
-        if _per_ip_count[client_ip] >= _MAX_CONNECTIONS_PER_IP:
-            logger.warning(f"TCP Connection REJECTED from {addr_str}: per-IP limit ({_MAX_CONNECTIONS_PER_IP}) reached.")
-            _connection_semaphore.release()
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-            return
-        _per_ip_count[client_ip] += 1
+    if _per_ip_count.get(client_ip, 0) >= _MAX_CONNECTIONS_PER_IP:
+        logger.warning(f"TCP Connection REJECTED from {addr_str}: per-IP limit ({_MAX_CONNECTIONS_PER_IP}) reached.")
+        _connection_semaphore.release()
+        _reject(writer)
+        return
+    _per_ip_count[client_ip] += 1
 
     if peer_socket and peer_socket.fileno() != -1:
         _setup_socket_keepalive(peer_socket)
@@ -152,6 +145,14 @@ async def client_connection_handler(reader: asyncio.StreamReader, writer: asynci
 
                 await handle_incoming_message(conn, message_line_str)
 
+                # A handler that closed the connection is done with it; `at_eof()` stays False
+                # while lines are buffered. `conn.closed`, not `writer.is_closing()`: a peer that
+                # hung up after its last frames closes the writer too, and those still count.
+                if conn.closed:
+                    break
+                # Neither does an authenticated client's backlog, for the same reason.
+                await asyncio.sleep(0)
+
                 if conn.authenticated and auth_timeout_active:
                     logger.info(f"TCP Client {conn.vehicle_id} ({conn.addr_str}) authenticated as type {conn.client_type}. Auth timeout disabled.")
                     auth_timeout_active = False
@@ -178,6 +179,11 @@ async def client_connection_handler(reader: asyncio.StreamReader, writer: asynci
                 await conn.close()
                 break
             except Exception as e:
+                if is_db_unavailable(e):
+                    # The login could not be checked: closed without being counted.
+                    log_db_unavailable(logger, "V2 login", e)
+                    await conn.close()
+                    break
                 logger.error(f"TCP General error handling client {conn.vehicle_id or conn.addr_str}: {e}", exc_info=True)
                 await conn.close()
                 break
@@ -189,20 +195,42 @@ async def client_connection_handler(reader: asyncio.StreamReader, writer: asynci
             try:
                 crud.vehicle.update_vehicle_last_seen_tcp(db, conn.vehicle_id)
             except Exception as e:
-                logger.error(f"TCP Failed to persist last_seen_tcp on disconnect for {conn.vehicle_id}: {e}")
+                if is_db_unavailable(e):
+                    log_db_unavailable(logger, "last_seen_tcp on disconnect", e)
+                else:
+                    logger.error(f"TCP Failed to persist last_seen_tcp on disconnect for {conn.vehicle_id}: {e}")
             finally:
                 db.close()
         manager.remove_connection(conn)
         if not conn.writer.is_closing():
             await conn.close()
         # Release connection limits
-        async with _per_ip_lock:
-            _per_ip_count[client_ip] = max(0, _per_ip_count[client_ip] - 1)
-            if _per_ip_count[client_ip] == 0:
-                del _per_ip_count[client_ip]
+        remaining = _per_ip_count.get(client_ip, 0) - 1
+        if remaining > 0:
+            _per_ip_count[client_ip] = remaining
+        else:
+            _per_ip_count.pop(client_ip, None)
         if _connection_semaphore is not None:
             _connection_semaphore.release()
         logger.info(f"TCP Connection for {conn.vehicle_id or 'Unknown'} ({conn.addr_str}) fully closed and removed.")
+
+
+class _Reader(asyncio.StreamReader):
+    """A broken connection is the end of the input, behind the lines already received
+    (asyncio's reader would raise first and leave them in its buffer)."""
+
+    def set_exception(self, exc):
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            self.feed_eof()
+        else:
+            super().set_exception(exc)
+
+
+async def _start_server(handler, host, port, **kwargs) -> asyncio.Server:
+    """asyncio.start_server() with our reader."""
+    loop = asyncio.get_running_loop()
+    return await loop.create_server(
+        lambda: asyncio.StreamReaderProtocol(_Reader(loop=loop), handler, loop=loop), host, port, **kwargs)
 
 
 async def _try_acquire_semaphore() -> bool:
@@ -262,7 +290,7 @@ async def start_tcp_server_main() -> List[asyncio.Task]:
     server_tasks = []
 
     try:
-        plain_server = await asyncio.start_server(
+        plain_server = await _start_server(
             lambda r, w: client_connection_handler(r, w, is_ssl=False),
             settings.SERVER_HOST, settings.TCP_PORT
         )
@@ -304,7 +332,7 @@ async def start_tcp_server_main() -> List[asyncio.Task]:
             try:
                 ssl_context.load_cert_chain(certfile=cert_path, keyfile=key_path)
                 # Use _ssl_client_handler to apply TLS handshake timeout
-                ssl_server = await asyncio.start_server(
+                ssl_server = await _start_server(
                     _ssl_client_handler,
                     settings.SERVER_HOST, settings.TCP_SSL_PORT,
                     ssl=ssl_context,

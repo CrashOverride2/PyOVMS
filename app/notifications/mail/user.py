@@ -1,15 +1,18 @@
 """Mail addressed to a single user: account, credentials and vehicle lifecycle.
 
-All five follow the same shape — resolve a locale, render a .txt/.html pair, hand the
+All of them follow the same shape — resolve a locale, render a .txt/.html pair, hand the
 result to the outbound queue — so it is expressed once in `_send_templated_email()`
-instead of five times.
+instead of once per mail.
 """
 
+import datetime
 import logging
 from typing import TYPE_CHECKING, Optional
+from zoneinfo import ZoneInfo
 
 from app.config import settings
 from app.notifications.email_queue import Priority, queue_email_notification
+from app.utils.timestamps import as_utc
 from app.notifications.templating import N_, get_gettext, render_file, template_env
 
 if TYPE_CHECKING:
@@ -155,4 +158,67 @@ def send_account_deletion_warning_email(user_email: str, user_display_name: str)
         },
         subject_suffix=" - PyOVMS",
         what="account deletion warning",
+    )
+
+
+def send_email_target_confirmation(
+    address: str, vehicle_id: str, confirmation_link: str, valid_days: int, locale: str,
+) -> bool:
+    """Ask the reader of `address` whether they want this vehicle's notifications there.
+    Quotes nothing the requesting account could write freely."""
+    return _send_templated_email(
+        address,
+        N_("Confirm E-mail Notifications"),
+        "email_target_confirmation",
+        {
+            "vehicle_id": vehicle_id,
+            "confirmation_link": confirmation_link,
+            "server_base_url": settings.SERVER_BASE_URL,
+            "valid_days": valid_days,
+        },
+        locale=locale,
+        subject_suffix=f": {vehicle_id} - PyOVMS",
+        what="e-mail target confirmation",
+        # Somebody just added the address and is waiting for this.
+        priority=Priority.HIGH,
+    )
+
+
+def _local_time(value: Optional[datetime.datetime], timezone: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        return value.astimezone(ZoneInfo(timezone or "UTC")).strftime("%Y-%m-%d %H:%M %Z")
+    except (KeyError, OSError, ValueError):  # an unknown zone name is a KeyError
+        return as_utc(value).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def send_vehicle_login_rejected_email(
+    *, vehicle_id: str, owner_email: str, username: str, protocol: str, reason: str,
+    count: int, address: Optional[str], since: datetime.datetime,
+    last_seen: Optional[datetime.datetime], timezone: Optional[str],
+) -> bool:
+    """Tell the owner that logins of their vehicle keep being refused, and what to check.
+
+    `protocol` is "mqtt" or "v2"; `reason` is "password", "username" or "v2_only".
+    """
+    return _send_templated_email(
+        owner_email,
+        N_("Vehicle Login Refused"),
+        "vehicle_login_rejected",
+        {
+            # Not the full name, which is free text: the address may be somebody else's.
+            "display_name": username,
+            "vehicle_id": vehicle_id,
+            "protocol": "V3 (MQTT)" if protocol == "mqtt" else "V2 (TCP)",
+            "reason": reason,
+            "count": count,
+            "address": address,
+            "since": _local_time(since, timezone),
+            "last_seen": _local_time(last_seen, timezone),
+            "server_base_url": settings.SERVER_BASE_URL,
+        },
+        subject_suffix=f": {vehicle_id} - PyOVMS",
+        what="refused vehicle login notice",
+        priority=Priority.NORMAL,
     )

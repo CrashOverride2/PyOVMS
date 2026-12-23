@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pathlib import Path
 import os
 from typing import Optional, List, Union
@@ -24,7 +24,8 @@ class Settings(BaseSettings):
     # servers share this event loop, so "waits forever" means the whole server.
     DB_POOL_SIZE: int = 10
     DB_MAX_OVERFLOW: int = 10
-    DB_POOL_TIMEOUT_SECONDS: int = 30
+    # Short, because some callers wait on the event loop.
+    DB_POOL_TIMEOUT_SECONDS: int = 5
 
 
     NTFY_SERVER: Optional[str] = "https://ntfy.sh" 
@@ -118,7 +119,7 @@ class Settings(BaseSettings):
     TCP_PORT: int = 6867
     TCP_SSL_PORT: int = 6870
     HTTP_PORT: int = 8000 
-    SERVER_VERSION: str = "2.7.0"
+    SERVER_VERSION: str = "2.8.2"
     SERVER_BASE_URL: str = "http://localhost:8000"
 
     SSL_CERT_FILE: Optional[str] = "cert.pem"
@@ -151,6 +152,8 @@ class Settings(BaseSettings):
 
     LOG_LEVEL: str = "INFO"
     LOG_HISTORY_DAYS: int = 7 
+    # Days the security audit log is kept; 0 keeps it for good.
+    SECURITY_EVENTS_RETENTION_DAYS: int = Field(0, ge=0, le=36500)
     LOG_FILE: Optional[str] = "pyovms_control.log"
     DEBUG_TCP_PACKETS: bool = False
 
@@ -216,6 +219,13 @@ class Settings(BaseSettings):
     TOTP_ENCRYPTION_KEY: str = "0gXIqS9Z0kZ-Yg7tJ2eX_rU8wH6vI9nL0fA3cE1bS2k=_change_this_strong_random_key"
     TOTP_ENCRYPTION_KEY_V2: Optional[str] = None  # For key rotation
 
+    @field_validator('TOTP_ENCRYPTION_KEY', 'TOTP_ENCRYPTION_KEY_V2')
+    @classmethod
+    def fernet_key_alphabet(cls, v: Optional[str]) -> Optional[str]:
+        """Accept a key in plain base64 (`openssl rand -base64 32`): cryptography refuses
+        `+` and `/` in a Fernet key since 51.0."""
+        return v.translate(str.maketrans("+/", "-_")) if v else v
+
     # WebAuthn/FIDO2 Configuration
     WEBAUTHN_RP_ID: str = "localhost"  # Your domain (e.g., "example.com")
     WEBAUTHN_RP_NAME: str = "PyOVMS"  # Display name for your service
@@ -233,6 +243,8 @@ class Settings(BaseSettings):
 
     MQTT_PASSWD_FILE: Optional[str] = None 
     MQTT_ACL_FILE: Optional[str] = None 
+    # FlashMQ's log, read to notice refused MQTT logins. Unset = V2 only.
+    MQTT_BROKER_LOG_FILE: Optional[str] = None
     MQTT_BROKER_HOST: Optional[str] = None
     MQTT_BROKER_PORT: int = 1883 
     

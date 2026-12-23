@@ -12,6 +12,7 @@ caught all six, which is why this also lives in requirements-dev.txt.
 import ast
 import builtins
 import pathlib
+import re
 
 import pytest
 
@@ -75,7 +76,7 @@ def test_security_manager_is_imported_wherever_it_is_used():
             continue
         if path.name == "security_manager.py":
             continue
-        if "import security_manager" not in source:
+        if not re.search(r"^\s*from app\.security_manager import .*\bsecurity_manager\b", source, re.MULTILINE):
             offenders.append(str(path.relative_to(REPO_ROOT)))
     assert offenders == [], f"security_manager used without being imported in: {offenders}"
 

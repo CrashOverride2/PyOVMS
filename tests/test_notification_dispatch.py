@@ -108,9 +108,12 @@ def dispatch_env(monkeypatch):
 
     monkeypatch.setattr(dispatcher._retry_scheduler, "schedule", _capture_retry)
 
+    # The sends outlive the dispatch call; without a pool they run inside it, in order.
+    monkeypatch.setattr(dispatcher, "_get_pool", lambda: None)
+
     monkeypatch.setattr(dispatcher, "SessionLocal", lambda: _FakeSession(env.sessions))
 
-    def _get_subscriptions(db, fk, limit=None):
+    def _get_subscriptions(db, fk, limit=None, confirmed_only=False):
         # The real one orders newest-first in SQL and applies the LIMIT there; the
         # dispatcher relies on both, so the fake has to honour the limit too.
         subs = list(env.subscriptions)
@@ -122,7 +125,7 @@ def dispatch_env(monkeypatch):
         ),
         push_subscription=types.SimpleNamespace(
             get_subscriptions_for_vehicle=_get_subscriptions,
-            delete_subscription=lambda db, sub_id, fk: env.deleted.append((sub_id, fk)),
+            delete_subscription=lambda db, sub_id, fk, endpoint=None: env.deleted.append((sub_id, fk)) or True,
         ),
     )
     monkeypatch.setattr(dispatcher, "crud", fake_crud)

@@ -30,6 +30,7 @@ from app.database import Base, SessionLocal, engine, get_db
 from app.main import app
 from app.models import db as models_db
 from app.security_manager import security_manager
+from app.services import email_target_confirmation
 
 PASSWORD = "CorrectHorse1!Battery"
 
@@ -65,6 +66,7 @@ def _clean(db):
     security_manager.failed_attempts.clear()
     security_manager._blocked_usernames.clear()
     security_manager._username_failures.clear()
+    email_target_confirmation.reset_limits()
     yield
 
 

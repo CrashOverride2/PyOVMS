@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query, status as http_status
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query, Request, status as http_status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 from typing import List, Optional, Dict, Any
@@ -8,8 +8,10 @@ from fastapi.concurrency import run_in_threadpool
 
 from app import crud, notifications
 from app.models import api as models_api, db as models_db
+from app.models.api import NO_NUL_PATTERN
 from app.database import get_db
 from app.connection_manager import manager as v2_manager
+from app.services.command_slots import RETRY_AFTER_SECONDS, TooManyCommands, command_slot
 from app.services.vehicle_service import (
     KartoDeletionFailed,
     send_command_to_vehicle,
@@ -17,12 +19,15 @@ from app.services.vehicle_service import (
 )
 from app.utils.datalog_definitions import DATALOG_DEFINITIONS
 from app.utils.email_validation import MAX_EMAIL_LENGTH, validate_email_address
+from app.utils.push_targets import (
+    INVALID_NTFY_TOPIC_MESSAGE, is_valid_ntfy_topic, normalize_ntfy_topic,
+)
 from app.utils.vehicle_data_presenter import parse_crash_log_data
 from app.utils.vehicle_state_parser import parse_vehicle_state_to_json, parse_v2_messages_to_metrics_dict
 from app.metrics_manager import metrics_manager
-from app.dependencies import require_active_api_user, require_admin_api_user
+from app.dependencies import RowId, require_active_api_user, require_admin_api_user
 from app.widget_push_service import widget_push_service
-from app.services import support_mode
+from app.services import email_target_confirmation, support_mode
 from app.utils.vehicle_access import can_administer_vehicle, is_vehicle_owner
 
 logger = logging.getLogger(__name__)
@@ -32,6 +37,7 @@ router = APIRouter(
     tags=["Vehicles & Commands API"],
 )
 
+from app.routers.ui import get_request_locale
 from .users import router as users_router, me_router as users_me_router
 from .apikeys import router as apikeys_router
 from .security_events import router as security_events_router
@@ -60,22 +66,14 @@ def api_auth_ping():
 def api_notification_queue_stats():
     """Counters for every queue a notification passes through.
 
-    `mail` — the queue refuses NORMAL and LOW priority mail once it is above
-    `normal_priority_limit` so that a password reset still gets through, and it drops a
-    message that has exhausted its retries. Both are logged and otherwise invisible;
-    `rejected` and `failed` are how an operator sees that it is happening at all.
-
-    `mqtt.dispatch` / `mqtt.data` — the two bounded stages behind the MQTT network
-    thread. This is the first place to look when notifications arrive late: a `queued`
-    that stays high names the stage that is behind, and `dropped` says it has already
-    started shedding. They are separate pools precisely so that a flood of history
-    records cannot be mistaken for, or cause, a push backlog.
-
-    `push_retries.pending` — sends that failed transiently and are waiting on a timer.
-    A large number here means a push provider is unhealthy, not that this server is.
+    `mail`: `rejected` and `failed` count what the outbound queue refused or gave up.
+    `mqtt.dispatch` / `mqtt.data`: the bounded stages behind the MQTT thread; a `queued`
+    that stays high names the stage that is behind.
+    `push_retries.pending`: sends waiting for a retry, or for the database.
+    `fanout`: the sends themselves; `waiting` counts those of owners at `per_owner`.
     """
     from app.mqtt_notification_subscriber import mqtt_notification_subscriber
-    from app.notifications.dispatcher import _retry_scheduler
+    from app.notifications.dispatcher import _retry_scheduler, fanout_stats
     from app.notifications.email_queue import mail_queue
     from app.services.metric_history.recorder import metric_recorder
 
@@ -83,6 +81,7 @@ def api_notification_queue_stats():
         "mail": mail_queue.stats(),
         "mqtt": mqtt_notification_subscriber.stats(),
         "push_retries": _retry_scheduler.stats(),
+        "fanout": fanout_stats(),
         "metric_history": metric_recorder.stats(),
     }
 
@@ -135,7 +134,7 @@ def api_list_all_vehicles(
 @router.get("/vehicles/{vehicle_db_id}", response_model=models_api.VehicleSecureInfo,
             dependencies=[Depends(require_active_api_user)])
 def api_get_vehicle(
-    vehicle_db_id: int,
+    vehicle_db_id: RowId,
     db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_active_api_user) 
 ):
@@ -154,7 +153,7 @@ def api_get_vehicle(
 @router.put("/vehicles/{vehicle_db_id}", response_model=models_api.VehicleInfo,
             dependencies=[Depends(require_active_api_user)])
 def api_update_vehicle(
-    vehicle_db_id: int,
+    vehicle_db_id: RowId,
     vehicle_in: models_api.VehicleUpdate,
     db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_active_api_user) 
@@ -184,7 +183,7 @@ def api_update_vehicle(
 @router.delete("/vehicles/{vehicle_db_id}", status_code=http_status.HTTP_204_NO_CONTENT,
                dependencies=[Depends(require_active_api_user)])
 async def api_delete_vehicle(
-    vehicle_db_id: int,
+    vehicle_db_id: RowId,
     db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_active_api_user) 
 ):
@@ -208,12 +207,13 @@ async def api_delete_vehicle(
     car_conn = v2_manager.get_car_connection(vehicle_to_delete_db.vehicle_id)
     if car_conn: await car_conn.close() 
 
-    crud.vehicle.delete_vehicle(db, vehicle_db_id) 
+    # Off the loop: the rows of a vehicle with a long history take their time.
+    await run_in_threadpool(crud.vehicle.delete_vehicle, db, vehicle_db_id)
     return None
 
 @router.get("/vehicles/{vehicle_module_id}/metrics/available", response_model=models_api.AvailableMetricsResponse,
             dependencies=[Depends(require_active_api_user)])
-async def api_get_available_metrics(
+def api_get_available_metrics(
     vehicle_module_id: str,
     db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_active_api_user)
@@ -224,11 +224,11 @@ async def api_get_available_metrics(
     vehicle_db = crud.vehicle.get_vehicle_by_vehicle_id(db, vehicle_module_id.upper())
     if not vehicle_db:
         raise HTTPException(status_code=404, detail="Vehicle not found")
-    if not await run_in_threadpool(support_mode.check_vehicle_access, current_user, vehicle_db, kind="api"):
+    if not support_mode.check_vehicle_access(current_user, vehicle_db, kind="api"):
         raise HTTPException(status_code=403, detail="Not authorized to access this vehicle's metrics")
 
-    # V2 metrics are derived from cached messages, run in threadpool as it might do some processing
-    v2_metrics_dict = await run_in_threadpool(parse_v2_messages_to_metrics_dict, vehicle_db)
+    # V2 metrics are derived from cached messages
+    v2_metrics_dict = parse_v2_messages_to_metrics_dict(vehicle_db)
     v2_metrics_list = sorted(v2_metrics_dict.keys())
 
     # V3 metrics are from the in-memory manager, which is fast
@@ -243,7 +243,7 @@ async def api_get_available_metrics(
 
 @router.post("/vehicles/{vehicle_module_id}/metrics/query", response_model=models_api.MetricsQueryResponse,
              dependencies=[Depends(require_active_api_user)])
-async def api_query_specific_metrics(
+def api_query_specific_metrics(
     vehicle_module_id: str,
     query_request: models_api.MetricsQueryRequest,
     db: Session = Depends(get_db),
@@ -256,11 +256,11 @@ async def api_query_specific_metrics(
     vehicle_db = crud.vehicle.get_vehicle_by_vehicle_id(db, vehicle_module_id.upper())
     if not vehicle_db:
         raise HTTPException(status_code=404, detail="Vehicle not found")
-    if not await run_in_threadpool(support_mode.check_vehicle_access, current_user, vehicle_db, kind="api"):
+    if not support_mode.check_vehicle_access(current_user, vehicle_db, kind="api"):
         raise HTTPException(status_code=403, detail="Not authorized to access this vehicle's metrics")
 
     # Get all available metrics
-    v2_metrics_dict = await run_in_threadpool(parse_v2_messages_to_metrics_dict, vehicle_db)
+    v2_metrics_dict = parse_v2_messages_to_metrics_dict(vehicle_db)
     v3_metrics_dict = metrics_manager.get_metrics_for_vehicle(vehicle_db.vehicle_id) or {}
 
     response_metrics: Dict[str, Any] = {}
@@ -281,6 +281,22 @@ async def api_query_specific_metrics(
         metrics=response_metrics
     )
 
+def _vehicle_to_command(
+    db: Session, vehicle_module_id: str, user: models_db.User, command: str
+) -> models_db.Vehicle:
+    """The vehicle, if this user may command it, detached from the session. The connection
+    goes back before the wait for the module's answer."""
+    vehicle_db = crud.vehicle.get_vehicle_by_vehicle_id(db, vehicle_module_id.upper())
+    if not vehicle_db:
+        raise HTTPException(status_code=404, detail="Vehicle not found")
+    if not support_mode.check_vehicle_access(
+        user, vehicle_db, kind="command",
+        detail={"command": support_mode.summarize_command(command), "via": "api"},
+    ):
+        raise HTTPException(status_code=403, detail="Not authorized to command this vehicle")
+    db.close()  # readable detached: the owner was loaded with the row
+    return vehicle_db
+
 @router.post("/command/{vehicle_module_id}", response_model=models_api.CommandResponse,
              dependencies=[Depends(require_active_api_user)])
 async def send_vehicle_command_api(
@@ -289,17 +305,17 @@ async def send_vehicle_command_api(
     db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_active_api_user) 
 ):
-    vehicle_db = crud.vehicle.get_vehicle_by_vehicle_id(db, vehicle_module_id.upper())
-    if not vehicle_db:
-        raise HTTPException(status_code=404, detail="Vehicle not found")
-    allowed = await run_in_threadpool(
-        support_mode.check_vehicle_access, current_user, vehicle_db, kind="command",
-        detail={"command": support_mode.summarize_command(cmd_req.command_code_with_args), "via": "api"},
-    )
-    if not allowed:
-        raise HTTPException(status_code=403, detail="Not authorized to command this vehicle")
-    
-    return await send_command_to_vehicle(vehicle_db, cmd_req.command_code_with_args)
+    vehicle_db = await run_in_threadpool(
+        _vehicle_to_command, db, vehicle_module_id, current_user, cmd_req.command_code_with_args)
+    try:
+        with command_slot(vehicle_db.vehicle_id):
+            return await send_command_to_vehicle(vehicle_db, cmd_req.command_code_with_args)
+    except TooManyCommands:
+        raise HTTPException(
+            status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many commands are already waiting for this vehicle's answer. Try again shortly.",
+            headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+        )
 
 @router.post("/notify/{vehicle_module_id}", status_code=http_status.HTTP_202_ACCEPTED,
              dependencies=[Depends(require_active_api_user)])
@@ -322,7 +338,8 @@ def send_manual_notification_api(
         notifications.dispatch_notification_to_vehicle,
         vehicle_id=vehicle_db.vehicle_id, title=title_to_use, message_plain=payload.message,
         ntfy_priority=payload.priority or 3, ntfy_tags=payload.tags,
-        source_protocol='v2', # Manual notifications are considered v2/UI originated
+        # Not 'v2', or a `both` vehicle that prefers V3 discards it as a duplicate.
+        source_protocol='manual',
         alert_type_char='I'
     )
     return {"status": "Notification dispatch accepted", "vehicle_id": vehicle_db.vehicle_id}
@@ -455,7 +472,9 @@ class UnifiedPushRegisterRequest(BaseModel):
         return _validate_push_endpoint_url(v)
 
 class FcmRegisterRequest(BaseModel):
-    token: str = Field(..., max_length=255, description="Firebase Cloud Messaging device token.")
+    # Printable ASCII, as every FCM token is. PostgreSQL stores no NUL: a 500 otherwise.
+    token: str = Field(..., max_length=255, pattern=r"^[\x21-\x7e]+$",
+                       description="Firebase Cloud Messaging device token.")
     device_id: Optional[str] = Field(None, max_length=64, description="Persistent device identifier (UUID) from the app.")
 
 @router.post("/vehicles/{vehicle_module_id}/push/unified", status_code=http_status.HTTP_200_OK)
@@ -481,8 +500,7 @@ def api_register_unified_push_endpoint(
     device_id = body.device_id or 'legacy'
     logger.debug(
         f"UnifiedPush registration request for vehicle {vehicle_module_id.upper()}: "
-        f"device_id={device_id[:8]}..., "
-        f"endpoint={body.endpoint[:60]}{'...' if len(body.endpoint) > 60 else ''}"
+        f"device_id={device_id[:8]}..."
     )
 
     # Insert/update per-device subscription row (removes conflicting FCM subscription
@@ -557,6 +575,7 @@ def _push_subscription_info(sub: models_db.PushSubscription) -> models_api.PushS
         endpoint=None if sub.push_type in _CREDENTIAL_ENDPOINT_TYPES else sub.endpoint,
         ntfy_server_url=sub.ntfy_server_url,
         has_auth=bool(sub.ntfy_auth_token or sub.ntfy_auth_password),
+        confirmed=sub.confirmed,
         created_at=sub.created_at,
     )
 
@@ -644,8 +663,9 @@ def api_get_datalog_types(
             dependencies=[Depends(require_active_api_user)])
 def api_get_datalog_records(
     vehicle_module_id: str,
-    type: str = Query(..., min_length=1, max_length=50, description="Record type, e.g. '*-LOG-Trip'."),
-    page: int = Query(1, ge=1),
+    type: str = Query(..., min_length=1, max_length=50, pattern=NO_NUL_PATTERN, description="Record type, e.g. '*-LOG-Trip'."),
+    # Bounded: the offset is page * page_size, and past 64 bits the database refuses it.
+    page: int = Query(1, ge=1, le=1_000_000),
     page_size: int = Query(100, ge=1, le=_DATALOG_MAX_PAGE_SIZE),
     db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_active_api_user)
@@ -846,24 +866,32 @@ class EmailRecipientRequest(BaseModel):
              status_code=http_status.HTTP_201_CREATED,
              dependencies=[Depends(require_active_api_user)])
 def api_add_email_recipient(
+    request: Request,
     vehicle_module_id: str,
     body: EmailRecipientRequest,
     db: Session = Depends(get_db),
     current_user: models_db.User = Depends(require_active_api_user)
 ):
-    """Add an e-mail address to this vehicle's notification targets.
+    """Add an e-mail address to this vehicle's notification targets, keyed by the address.
 
-    Keyed by the address, so adding one twice updates the existing row rather
-    than accumulating duplicates, and the per-vehicle subscription cap applies
-    exactly as it does to a device registration.
+    The address gets a mail with a confirmation link and receives notifications only once
+    that was confirmed (`confirmed` in the answer). Adding an unconfirmed address again
+    sends the link again; 429 when too many were asked for.
     """
     vehicle_db = _get_vehicle_owner_or_404(db, current_user, vehicle_module_id)
 
-    subscription = crud.push_subscription.add_manual_email(db, vehicle_db.id, body.email)
-    db.commit()
-    db.refresh(subscription)
+    try:
+        subscription, accepted = email_target_confirmation.add_target(
+            db, request, current_user, vehicle_db, body.email, get_request_locale(request))
+    except email_target_confirmation.TooManyConfirmations:
+        raise HTTPException(
+            status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many confirmation mails. Please try again later.",
+            headers={"Retry-After": "3600"},
+        )
 
-    logger.info(f"E-mail recipient added for vehicle {vehicle_db.vehicle_id}")
+    logger.info(f"E-mail recipient added for vehicle {vehicle_db.vehicle_id}"
+                f"{'' if accepted else ' (confirmation mail not accepted)'}")
     return _push_subscription_info(subscription)
 
 
@@ -889,10 +917,12 @@ class NtfySubscriptionRequest(BaseModel):
 
     @field_validator('topic')
     @classmethod
-    def strip_topic(cls, v):
-        topic = v.strip()
+    def check_topic(cls, v):
+        topic = normalize_ntfy_topic(v)
         if not topic:
             raise ValueError('ntfy topic cannot be empty')
+        if not is_valid_ntfy_topic(topic):
+            raise ValueError(INVALID_NTFY_TOPIC_MESSAGE)
         return topic
 
     @field_validator('server_url')

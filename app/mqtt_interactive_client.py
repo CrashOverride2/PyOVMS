@@ -32,10 +32,29 @@ class MqttInteractiveClient:
         self._client.on_disconnect = self._on_disconnect
 
         try:
-            self._client.connect(settings.MQTT_BROKER_HOST, settings.MQTT_BROKER_PORT, 60)
+            # See MqttMetricsSubscriber.connect(): the loop makes the first attempt too.
+            self._client.on_connect_fail = self._on_connect_fail
+            self._client.connect_async(settings.MQTT_BROKER_HOST, settings.MQTT_BROKER_PORT, 60)
             self._client.loop_start()
         except Exception as e:
             logger.error(f"MQTT Interactive Client failed to connect: {e}", exc_info=True)
+
+    def _on_connect_fail(self, client, userdata):
+        logger.warning("MQTT Interactive Client cannot reach the broker; retrying.")
+
+    @staticmethod
+    def _settle(future: asyncio.Future, response: Optional[str]):
+        """Answer or cancel a waiting command from paho's thread; a future belongs to its loop."""
+        def apply():
+            if not future.done():
+                if response is None:
+                    future.cancel("MQTT client disconnected")
+                else:
+                    future.set_result(response)
+        try:
+            future.get_loop().call_soon_threadsafe(apply)
+        except RuntimeError:
+            pass  # the loop is closed, and with it the waiter
 
     def _on_connect(self, client, userdata, flags, rc):
         if rc == 0:
@@ -51,10 +70,9 @@ class MqttInteractiveClient:
     def _on_disconnect(self, client, userdata, rc):
         logger.warning(f"MQTT Interactive Client disconnected with code {rc}.")
         self._is_connected = False
-        for future in self.command_futures.values():
-            if not future.done():
-                future.cancel("MQTT client disconnected")
-        self.command_futures.clear()
+        # A copy: each waiter takes its own entry out on the event loop.
+        for future in list(self.command_futures.values()):
+            self._settle(future, None)
 
     def _on_message(self, client, userdata, msg):
         try:
@@ -63,10 +81,10 @@ class MqttInteractiveClient:
                 command_id = topic_parts[-1]
                 future = self.command_futures.get(command_id)
                 if future and not future.done():
-                    response_payload = msg.payload.decode()
+                    response_payload = msg.payload.decode("utf-8", errors="replace")
                     # Length only: the reply is the owner's data, and every admin reads this log.
                     logger.info(f"MQTT Interactive: Received response for command ID {command_id} ({len(response_payload)} chars)")
-                    future.set_result(response_payload)
+                    self._settle(future, response_payload)
         except Exception as e:
             logger.error(f"Error processing MQTT interactive response on topic {msg.topic}: {e}", exc_info=True)
 
@@ -75,7 +93,7 @@ class MqttInteractiveClient:
             return models_api.CommandResponse(vehicle_id=vehicle_id, success=False, error_message="MQTT Interactive Client is not connected.")
 
         command_id = secrets.token_hex(8)
-        future = asyncio.get_event_loop().create_future()
+        future = asyncio.get_running_loop().create_future()
         self.command_futures[command_id] = future
 
         topic = f"ovms/{user}/{vehicle_id}/client/{self.client_id}/command/{command_id}"
