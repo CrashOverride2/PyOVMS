@@ -16,7 +16,12 @@ V2 (TCP) and V3 (MQTT) protocol support · Real-time WebSocket UI · Push notifi
 
 PyOVMS is **fully compatible with the official OVMS apps over the V2 protocol** — they connect to a PyOVMS instance exactly as they would to any other OVMS server. The **OVMS Connect** app goes further: it subscribes to your vehicle over MQTT (V3) and uses the server's REST API for everything else, including all available metrics, charge logs and trip tracking.
 
-[**Android — Google Play**](https://play.google.com/store/apps/details?id=com.CrashOverride.OVMS) · [**iOS — App Store**](https://apps.apple.com/us/app/ovms-connect/id6747955064)
+<p>
+  <a href="https://apps.apple.com/app/ovms-connect/id6747955064"><img align="middle" width="162" src="https://toolbox.marketingtools.apple.com/api/v2/badges/download-on-the-app-store/black/en-us" alt="Download on the App Store"></a>
+  <a href="https://play.google.com/store/apps/details?id=com.CrashOverride.OVMS"><img align="middle" width="207" src="https://play.google.com/intl/en_us/badges/static/images/badges/en_badge_web_generic.png" alt="Get it on Google Play"></a>
+</p>
+
+The app is open source as well: [**OVMS Connect source code**](https://github.com/CrashOverride2/OVMS-Connect).
 
 ---
 
@@ -338,7 +343,7 @@ Every document in this repository, and when you need it:
 
 ## Credits
 
-- **schorle** — Core & V2 protocol implementation
+- **Phillipp Stengel** (schorle) — Core & V2 protocol implementation
 
 ## License
 
